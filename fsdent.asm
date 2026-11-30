@@ -292,6 +292,29 @@ _vmm_config_dir:
         mov eax, edx
         ret
 
+; VSHARE.386 (device 483h, file sharing and byte-range locks; the services VFAT.386 uses).
+; Each: u32 vs_N(a, b, c, d, e), 0 = allowed. The five arguments are passed on as they are.
+%macro VSCALL 2
+global %1
+%1:
+        push ebp
+        mov ebp, esp
+        push dword [ebp+24]
+        push dword [ebp+20]
+        push dword [ebp+16]
+        push dword [ebp+12]
+        push dword [ebp+8]
+        VxDCall %2
+        add esp, 20
+        pop ebp
+        ret
+%endmacro
+VSCALL _vs_open, 04830001h      ; (struct shrec *new, enum proc, ctx): sharing check
+VSCALL _vs_lock, 04830002h      ; (u32 *head, start, length, pid, handle)
+VSCALL _vs_unlock, 04830003h    ; (u32 *head, start, length, pid, handle)
+VSCALL _vs_remove, 04830004h    ; (u32 *head, 0, handle): a handle's locks at close
+VSCALL _vs_check, 04830005h     ; (u32 head, start, length, pid, handle): read/write range
+
 ; byte out to the debug port (QEMU -debugcon)
 global _dbg_out
 _dbg_out:

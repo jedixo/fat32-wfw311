@@ -79,7 +79,7 @@ The full notes are in `README.TXT`. In short:
 ## Limits
 
 - **Names:** 8.3 names only. Long-name entries are removed with their file (delete, rename).
-- **Sharing:** no SHARE-style sharing checks or byte-range locks yet (locks report success). Renaming or deleting an open file is refused.
+- **Sharing:** file sharing modes and byte-range locks go through WfW's VSHARE.386 (as with VFAT). `test/shrt.c` gives the same results as MS-DOS with SHARE. Conflicts reach MS-DOS programs as error 05h, which is IFSMGR's translation and the same with VFAT. Renaming or deleting an open file is refused.
 - **Free space:** INT 21h 36h reports free space scaled to 16-bit counts, as MS-DOS 7.1 does for FAT32 (at most 2 GB).
 - **Testing:** in QEMU (PIIX3 IDE and ICH9 AHCI with WINDISK):
   - FAT32 and FAT16 boot drives and a FAT32 second drive;

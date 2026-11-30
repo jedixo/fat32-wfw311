@@ -535,8 +535,43 @@ struct file {
     u32 refs;
     int dirty;
     u32 lpos, lclus;            /* cluster cache: byte offset (cluster aligned) -> cluster */
+    struct handle *handles;     /* its open handles (for VSHARE's sharing check) */
+    u32 locks;                  /* VSHARE's byte-range lock list of the file */
 };
-struct handle { struct file *f; u8 mode; u32 pos; };
+struct handle { struct handle *next; struct file *f; u8 mode; u16 pid, smode; u32 pos; };
+
+/* ---- VSHARE.386: sharing modes and byte-range locks, as VFAT.386 uses them ----
+   Open: VSHARE_Open(new, enum, ctx) gets a record {pid, -, -, mode, flags} for the new open
+   and calls enum(out, ctx) for each existing open of the file (same record, return 1; 0 at
+   the end); it answers 0 or a sharing violation. The lock list lives in the file (locks). */
+extern u32 __cdecl vs_open(void *rec, void *proc, void *ctx, u32 d, u32 e);
+extern u32 __cdecl vs_lock(u32 *head, u32 start, u32 len, u32 pid, u32 h);
+extern u32 __cdecl vs_unlock(u32 *head, u32 start, u32 len, u32 pid, u32 h);
+extern u32 __cdecl vs_remove(u32 *head, u32 zero, u32 h, u32 d, u32 e);
+extern u32 __cdecl vs_check(u32 head, u32 start, u32 len, u32 pid, u32 h);
+static int vshare;              /* VSHARE.386 is loaded */
+#define E_SHARE 0x20
+#define E_LOCK 0x21
+struct shrec { u32 pid, file, cur; u16 mode, flags; };
+
+static int __cdecl vs_enum(struct shrec *out, struct handle **cur)
+{
+    struct handle *h = *cur;
+    if (!h) return 0;
+    *cur = h->next;
+    mset(out, 0, sizeof(*out));
+    out->pid = h->pid;
+    out->mode = h->smode;
+    return 1;
+}
+
+/* the mode word VSHARE expects: access + sharing (FCB opens, mode 7Fh: 82h with bit 15) */
+static u16 smode(u8 mode)
+{
+    u8 m = (u8)(mode & 0x7F);
+    if (m == 0x7F) m = 0x82;
+    return (u16)((m & 0x7F) | ((m & 0x80) << 8));
+}
 static struct file *files;
 static u8 *bounce;              /* 64 KB transfer buffer */
 #define BOUNCE 65536UL
@@ -699,6 +734,10 @@ static int __cdecl hf_read(struct ioreq *ir)
     u32 done;
     int r;
     enter();
+    if (vshare && h->f->locks && ir->ir_length && vs_check(h->f->locks, ir->ir_pos, ir->ir_length, ir->ir_pid, (u32)h)) {
+        ir->ir_length = 0;
+        return leave(ir, E_LOCK);
+    }
     r = file_rw(h->f, ir->ir_pos, ir->ir_length, ir->ir_data, 0, &done);
     ir->ir_length = done;
     ir->ir_pos += done;
@@ -713,6 +752,7 @@ static int __cdecl hf_write(struct ioreq *ir)
     int r;
     enter();
     if ((h->mode & 7) == 0) r = E_ACCESS;
+    else if (vshare && h->f->locks && ir->ir_length && vs_check(h->f->locks, ir->ir_pos, ir->ir_length, ir->ir_pid, (u32)h)) r = E_LOCK;
     else if (!ir->ir_length) r = file_setsize(h->f, ir->ir_pos);   /* write of 0 bytes: set the size */
     else r = file_rw(h->f, ir->ir_pos, ir->ir_length, ir->ir_data, 1, &done);
     if (r == E_FULL && done) r = 0;                        /* MS-DOS: a short count, no error */
@@ -739,7 +779,12 @@ static int __cdecl hf_close(struct ioreq *ir)
     int r;
     enter();
     r = file_sync(h->f);
+    /* a process's close (also a child's copy of an inherited handle) drops that process's
+       locks only; the final close all of the handle's */
+    if (vshare && ir->ir_flags && h->f->locks) vs_remove(&h->f->locks, ir->ir_flags == 1 ? ir->ir_pid : 0, (u32)h, 0, 0);
     if (ir->ir_flags == 2) {
+        struct handle **pp;
+        for (pp = &h->f->handles; *pp; pp = &(*pp)->next) if (*pp == h) { *pp = h->next; break; }
         file_put(h->f);
         vmm_free(h);
     }
@@ -753,7 +798,18 @@ static int __cdecl hf_commit(struct ioreq *ir)
     return leave(ir, file_sync(h->f));
 }
 
-static int __cdecl hf_locks(struct ioreq *ir) { ir->ir_error = 0; return 0; }
+static int __cdecl hf_locks(struct ioreq *ir)
+{
+    struct handle *h = (struct handle *)ir->ir_fh;
+    u32 r;
+    if (!vshare) { ir->ir_error = 0; return 0; }
+    enter();
+    if (ir->ir_flags & 1) r = vs_unlock(&h->f->locks, ir->ir_pos, ir->ir_aux2, ir->ir_pid, (u32)h);
+    else r = vs_lock(&h->f->locks, ir->ir_pos, ir->ir_aux2, ir->ir_pid, (u32)h);
+    logf("fat32: lock flags %x pos %x len %x", ir->ir_flags, ir->ir_pos, ir->ir_aux2);
+    logf(" pid %x h %x -> %x\r\n", ir->ir_pid, (u32)h, r);
+    return leave(ir, r ? E_LOCK : 0);
+}
 
 static int __cdecl hf_times(struct ioreq *ir)
 {
@@ -805,12 +861,24 @@ static int __cdecl vf_open(struct ioreq *ir)
     if (!fl) { if (h) vmm_free(h); return leave(ir, E_NOMEM); }
     h->f = fl;
     h->mode = mode;
+    h->pid = *(u16 *)((u8 *)ir + 0x0A);
+    h->smode = smode(mode);
+    if (vshare && fl->handles) {
+        struct shrec rec;
+        struct handle *cur = fl->handles;
+        mset(&rec, 0, sizeof(rec));
+        rec.pid = h->pid;
+        rec.mode = h->smode;
+        if (vs_open(&rec, (void *)vs_enum, &cur, 0, 0)) { file_put(fl); vmm_free(h); return leave(ir, E_SHARE); }
+    }
+    h->next = fl->handles;
+    fl->handles = h;
     if (!created && (act & 0x0F) == 2) {                    /* replace: truncate */
         r = file_setsize(fl, 0);
         fl->d.attr = (u8)((ir->ir_length & 0x27) | A_ARC);
         stamp(&fl->d);
         file_sync(fl);
-        if (r) { file_put(fl); vmm_free(h); return leave(ir, r); }
+        if (r) { fl->handles = h->next; file_put(fl); vmm_free(h); return leave(ir, r); }
     }
     ir->ir_fh = (u32)h;
     ((void **)ir->ir_aux1)[0] = hf_read;
@@ -1229,18 +1297,20 @@ extern const char *__cdecl vmm_profile_next(const char *prev, const char *key);
 
 /* is IFSMGR.386 among the [386Enh] device= lines? (calling a VxD that is not loaded is
    a fatal error on Windows 3.1) */
-static int ifsmgr_loaded(void)
+static int device_loaded(const char *name)
 {
     const char *s;
     for (s = vmm_profile_string(0, "device"); s; s = vmm_profile_next(s, "device")) {
         const char *p = s, *q = 0;
+        int k;
         for (; *p; p++) if (*p == '\\' || *p == ':') q = p + 1;
         p = q ? q : s;
-        if (upc(p[0]) == 'I' && upc(p[1]) == 'F' && upc(p[2]) == 'S' && upc(p[3]) == 'M' && upc(p[4]) == 'G' &&
-            upc(p[5]) == 'R' && (p[6] == '.' || !p[6])) return 1;
+        for (k = 0; name[k] && upc(p[k]) == name[k]; k++) ;
+        if (!name[k] && (p[k] == '.' || !p[k])) return 1;
     }
     return 0;
 }
+static int ifsmgr_loaded(void) { return device_loaded("IFSMGR"); }
 
 static int ifs_tables(u8 **flags, u8 **i13, u32 **startp)
 {
@@ -1417,7 +1487,7 @@ void __cdecl fsd_device_init(u32 vm, u32 *client)
     u8 *flags, *i13;
     u32 *start, ddt, n = 0;
     int i, e;
-    vols = 0; files = 0; cuse = 0; srchnext = 0; alldrives = 1;
+    vols = 0; files = 0; cuse = 0; srchnext = 0; alldrives = 1; vshare = 0;
     mset(cache, 0, sizeof(cache)); mset(srch, 0, sizeof(srch)); mset(drives, 0, sizeof(drives));
     mset(mapb, 0, sizeof(mapb)); mset(maps, 0, sizeof(maps));
     mset(&st, 0, sizeof(st)); st.ver = 1; st.size = sizeof(st); st.swapdrive = 0xFF;
@@ -1437,6 +1507,8 @@ void __cdecl fsd_device_init(u32 vm, u32 *client)
     if (!iosem || !fsdsem || !cmem || !bounce) { logf("fat32: no memory\r\n", 0, 0, 0); return; }
     vmm_sem_signal(fsdsem);
     for (i = 0; i < NCACHE; i++) cache[i].data = cmem + i * 512;
+    vshare = device_loaded("VSHARE");
+    logf("fat32: VSHARE %s\r\n", (u32)(vshare ? "loaded: sharing and locks" : "not loaded"), 0, 0);
     if ((e = ifs_tables(&flags, &i13, &start)) != 0) {
         logf("fat32: IFSMGR not recognised (%x), FAT32 drives stay with MS-DOS\r\n", (u32)e, 0, 0);
         return;

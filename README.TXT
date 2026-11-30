@@ -57,7 +57,12 @@ SYSTEM.INI
 
 Limits (this version)
 - 8.3 names only. Long-name entries are removed with their file (delete, rename).
-- No file sharing checks (VSHARE) or byte-range locks yet; locks report success.
+- File sharing and record locks through VSHARE.386 (as VFAT.386 uses it) when it is
+  loaded: test\shrt.c gives the same results as MS-DOS with SHARE (deny modes,
+  locks across processes). Conflicts reach MS-DOS programs as error 05h, as with
+  VFAT (IFSMGR's translation). Unlike VFAT, a child process's exit (with the
+  parent's inherited handle) drops only the child's locks. POSTSET removes
+  SHARE.EXE from CONFIG.SYS (kept as CONFIG.SHR).
 - INT 21h 36h free space is scaled to 16-bit counts as MS-DOS 7.1 does (max 2 GB).
 - The WfW Control Panel's "File Access: 16-Bit" line asks VFAT, not IFSMGR.
 
