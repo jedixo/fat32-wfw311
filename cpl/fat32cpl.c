@@ -127,7 +127,15 @@ static void fill(HWND dlg)
         if (d->state == DS_MOUNTED) {
             commas(a, mb(d->total, d->spcshift));
             commas(b, mb(d->freec, d->spcshift));
-            if ((d->fat == 0xCD || d->fat == 0xDF) && !d->total)
+            if (d->fat == 12 && !d->total)
+                wsprintf(line, "%c:\tFloppy\tno disk\t\t\t%02Xh\t%s", 'A' + i, d->unit, (LPSTR)why(d->state));
+            else if (d->fat == 12) {
+                /* floppies: KB (clusters of 512 << spcshift bytes) */
+                commas(a, (d->total << d->spcshift) / 2);
+                commas(b, (d->freec << d->spcshift) / 2);
+                wsprintf(line, "%c:\tFAT12\t%s KB\t%s KB free\t%d KB\t%02Xh\t%s",
+                         'A' + i, (LPSTR)a, (LPSTR)b, (1 << d->spcshift) / 2, d->unit, (LPSTR)why(d->state));
+            } else if ((d->fat == 0xCD || d->fat == 0xDF) && !d->total)
                 wsprintf(line, "%c:\tCD/DVD\tno disc\t\t\t\t%s", 'A' + i, (LPSTR)why(d->state));
             else if (d->fat == 0xCD || d->fat == 0xDF)
                 wsprintf(line, "%c:\t%s\t%s MB\t(disc)\t2 KB\t\t%s", 'A' + i,

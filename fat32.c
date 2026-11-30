@@ -9,6 +9,10 @@
    data tables) for the drives it will serve. The request interface is the one VFAT.386
    uses: an ioreq per call, volume and handle function tables (version 314h).
 
+   Floppy drives (FAT12) are served too when FLOPPY.386 drives the controller: it
+   registers them with BlockDev, and its descriptor carries a function telling of disk
+   changes (looked at once per request; see vready).
+
    Short names only (8.3); long-name entries of a file are removed with it. */
 
 typedef unsigned char u8;
@@ -28,6 +32,8 @@ extern u32 __cdecl ifs_get_version(void);
 extern u8 ifs_gv_site[];
 extern int __cdecl ifs_register_mount(void *proc);
 extern u32 __cdecl ifs_dostime(void);
+extern u32 __cdecl vmm_hook_v86_21(void);
+extern u32 __cdecl vmm_hook_v86_abs(u32 intno);
 struct v86regs { u32 eax, ebx, ecx, edx, esi, edi, ds, es, flags; };
 extern void __cdecl v86_int(u32 vm, u32 *client, int intno, struct v86regs *r);
 extern void __cdecl dbg_out(int c);
@@ -118,6 +124,16 @@ struct fstat {
 };
 static struct fstat st;
 
+/* the request's disk error as an MS-DOS error, for floppies (FLOPPY.386's BlockDev status:
+   17h write protected, 18h not ready); flbad: that floppy's cache is no longer trusted */
+static int ioerr;
+static struct bdd *flbad;
+#define E_WRPROT 0x13
+#define E_NOTREADY 0x15
+#define E_BADCHG 0x22
+#define FLPY 0x59504C46UL
+static int isfloppy(struct bdd *b) { return !(b->flags & 1) && b->int13 < 2 && *(u32 *)((u8 *)b + 0x70) == FLPY; }
+
 static int disk_io(struct bdd *b, u32 lba, u32 n, void *buf, int wr)
 {
     struct bcb c;
@@ -134,6 +150,10 @@ static int disk_io(struct bdd *b, u32 lba, u32 n, void *buf, int wr)
     if (c.status >= 0x10) {
         st.errors++;
         logf("fat32: disk %s error %x at %x\r\n", (u32)(wr ? "write" : "read"), c.status, lba);
+        if (isfloppy(b)) {
+            flbad = b;
+            if (!ioerr) ioerr = c.status == 0x18 ? E_NOTREADY : c.status == 0x17 ? E_WRPROT : E_GENERAL;
+        }
         return -1;
     }
     return 0;
@@ -145,6 +165,8 @@ struct vol {
     struct bdd *bdd;
     u32 start;                  /* partition start (absolute sector) */
     u8 drive, fat32, spc, cshift;
+    u8 fat12, fl, ok, err;       /* fl: floppy (FLOPPY.386); ok: its disk is readable, else err */
+    u32 gen, epoch, chk;        /* floppy: change count seen, volume generation, request looked at */
     u32 fatstart, fatsz, nfats, rootclus, rootstart, rootsecs, datastart;
     u32 maxclus;                /* highest valid cluster number */
     u32 freecnt, nextfree, fsinfo;
@@ -155,6 +177,8 @@ static struct vol *vols;
 static u8 drives[26];           /* [FAT32] Drives= (empty: all FAT32 drives) */
 static int alldrives = 1;
 static struct bdd *mapb[26];     /* drives we handed to IFSMGR: their disk and start */
+static struct bdd *flb[26];     /* floppy letters: FLOPPY.386's device */
+static u8 flunit[2];            /* letter + 1 of each floppy unit */
 static u32 maps[26];
 
 /* ---- sector cache (FAT, directories, FSINFO): write-back until the end of each request ---- */
@@ -184,10 +208,20 @@ static void cache_drop(struct vol *v)
     for (i = 0; i < NCACHE; i++) if (cache[i].v == v) { cflush1(&cache[i]); cache[i].valid = 0; cache[i].v = 0; }
 }
 
+/* a floppy's sectors after a disk change: dropped, never written */
+static void cache_discard(struct vol *v)
+{
+    int i;
+    for (i = 0; i < NCACHE; i++) if (cache[i].v == v) { cache[i].valid = 0; cache[i].dirty = 0; cache[i].v = 0; }
+}
+
+static int vready(struct vol *v);
+
 /* relative sector -> cache entry (read unless nofill) */
 static struct cent *cget(struct vol *v, u32 lba, int nofill)
 {
     int i, best = 0;
+    if (v->fl && vready(v)) return 0;
     for (i = 0; i < NCACHE; i++)
         if (cache[i].valid && cache[i].v == v && cache[i].lba == lba) { cache[i].use = ++cuse; st.hits++; return &cache[i]; }
     st.misses++;
@@ -216,10 +250,45 @@ static void cache_inval(struct vol *v, u32 lba, u32 n)
 static int iseoc(struct vol *v, u32 c) { return c < 2 || c > v->maxclus; }
 static u32 clus2sec(struct vol *v, u32 c) { return v->datastart + ((c - 2) << v->cshift); }
 
+/* FAT12: 12-bit entries, one in two crossing a sector boundary */
+static u32 fat12_get(struct vol *v, u32 c)
+{
+    u32 off = c + c / 2, w;
+    struct cent *e = cget(v, v->fatstart + off / 512, 0);
+    if (!e) return EOC;
+    w = e->data[off % 512];
+    if (off % 512 == 511) {
+        if (!(e = cget(v, v->fatstart + off / 512 + 1, 0))) return EOC;
+        w |= (u32)e->data[0] << 8;
+    } else w |= (u32)e->data[off % 512 + 1] << 8;
+    w = c & 1 ? w >> 4 : w & 0xFFF;
+    return w >= 0xFF8 ? EOC : w;
+}
+
+static int fat12_set(struct vol *v, u32 base, u32 c, u32 x)
+{
+    u32 off = c + c / 2;
+    struct cent *e = cget(v, base + off / 512, 0);
+    u8 *p;
+    if (!e) return -1;
+    p = e->data + off % 512;
+    *p = (u8)(c & 1 ? (*p & 0x0F) | (x << 4 & 0xF0) : x & 0xFF);
+    e->dirty = 1;
+    if (++off % 512 == 0) {
+        if (!(e = cget(v, base + off / 512, 0))) return -1;
+        p = e->data;
+    } else p++;
+    *p = (u8)(c & 1 ? x >> 4 : (*p & 0xF0) | (x >> 8 & 0x0F));
+    e->dirty = 1;
+    return 0;
+}
+
 static u32 fat_get(struct vol *v, u32 c)
 {
     u32 off = v->fat32 ? c * 4 : c * 2;
-    struct cent *e = cget(v, v->fatstart + off / 512, 0);
+    struct cent *e;
+    if (v->fat12) return fat12_get(v, c);
+    e = cget(v, v->fatstart + off / 512, 0);
     if (!e) return EOC;
     if (v->fat32) return *(u32 *)(e->data + off % 512) & 0x0FFFFFFFUL;
     c = *(u16 *)(e->data + off % 512);
@@ -229,6 +298,11 @@ static u32 fat_get(struct vol *v, u32 c)
 static int fat_set(struct vol *v, u32 c, u32 val)
 {
     u32 off = v->fat32 ? c * 4 : c * 2, k;
+    if (v->fat12) {
+        for (k = 0; k < v->nfats; k++)
+            if (fat12_set(v, v->fatstart + k * v->fatsz, c, val >= 0x0FFFFFF8UL ? 0xFFF : val & 0xFFF)) return -1;
+        return 0;
+    }
     for (k = 0; k < v->nfats; k++) {
         struct cent *e = cget(v, v->fatstart + k * v->fatsz + off / 512, 0);
         if (!e) return -1;
@@ -244,6 +318,11 @@ static int fat_set(struct vol *v, u32 c, u32 val)
 static void count_free(struct vol *v)
 {
     u32 c = 0, n = 0, per = v->fat32 ? 128 : 256, s, k;
+    if (v->fat12) {
+        for (c = 2; c <= v->maxclus; c++) if (!fat_get(v, c)) n++;
+        v->freecnt = n;
+        return;
+    }
     for (s = 0; s < v->fatsz && c <= v->maxclus; s++) {
         struct cent *e = cget(v, v->fatstart + s, 0);
         if (!e) return;
@@ -533,6 +612,7 @@ struct file {
     u32 dir, idx;               /* its directory entry */
     struct dent d;
     u32 refs;
+    u32 epoch;                  /* the volume's generation at open (floppy disk changes) */
     int dirty;
     u32 lpos, lclus;            /* cluster cache: byte offset (cluster aligned) -> cluster */
     struct handle *handles;     /* its open handles (for VSHARE's sharing check) */
@@ -579,10 +659,10 @@ static u8 *bounce;              /* 64 KB transfer buffer */
 static struct file *file_get(struct vol *v, u32 dir, u32 idx, struct dent *d)
 {
     struct file *f;
-    for (f = files; f; f = f->next) if (f->v == v && f->dir == dir && f->idx == idx) { f->refs++; return f; }
+    for (f = files; f; f = f->next) if (f->v == v && f->dir == dir && f->idx == idx && f->epoch == v->epoch) { f->refs++; return f; }
     f = vmm_alloc(sizeof(*f));
     if (!f) return 0;
-    f->v = v; f->dir = dir; f->idx = idx; f->d = *d; f->refs = 1;
+    f->v = v; f->dir = dir; f->idx = idx; f->d = *d; f->refs = 1; f->epoch = v->epoch;
     f->next = files;
     files = f;
     return f;
@@ -599,7 +679,7 @@ static void file_put(struct file *f)
 static struct file *file_find(struct vol *v, u32 dir, u32 idx)
 {
     struct file *f;
-    for (f = files; f; f = f->next) if (f->v == v && f->dir == dir && f->idx == idx) return f;
+    for (f = files; f; f = f->next) if (f->v == v && f->dir == dir && f->idx == idx && f->epoch == v->epoch) return f;
     return 0;
 }
 
@@ -607,6 +687,7 @@ static int file_sync(struct file *f)
 {
     if (!f->dirty) return 0;
     f->dirty = 0;
+    if (f->epoch != f->v->epoch) return E_BADCHG;     /* opened on another disk */
     return dupdate(f->v, f->dir, f->idx, &f->d);
 }
 
@@ -652,6 +733,9 @@ static int file_rw(struct file *f, u32 pos, u32 len, u8 *buf, int wr, u32 *done)
     struct vol *v = f->v;
     u32 csize = 512UL << v->cshift;
     *done = 0;
+    if (v->fl && vready(v)) return ioerr;
+    if (f->epoch != v->epoch) return E_BADCHG;
+    csize = 512UL << v->cshift;
     if (!wr) {
         if (pos >= f->d.size) return 0;
         if (len > f->d.size - pos) len = f->d.size - pos;
@@ -715,17 +799,25 @@ static int file_setsize(struct file *f, u32 size)
 
 /* ---- request plumbing ---- */
 static u32 fsdsem;
-static void enter(void) { vmm_sem_wait(fsdsem); st.requests++; }
+static void enter(void) { vmm_sem_wait(fsdsem); st.requests++; ioerr = 0; flbad = 0; }
 static int leave(struct ioreq *ir, int err)
 {
     struct vol *v;
     for (v = vols; v; v = v->next) fsinfo_write(v);
     if (cache_flush() && !err) err = E_GENERAL;
+    if (err && ioerr) err = ioerr;
+    /* a floppy that failed (write protected, removed): its cache is dropped, the disk read again */
+    if (flbad) for (v = vols; v; v = v->next) if (v->bdd == flbad) { cache_discard(v); v->gen = 0xFFFFFFFFUL; }
+    ioerr = 0;
+    flbad = 0;
     ir->ir_error = (u16)err;
     vmm_sem_signal(fsdsem);
     return err;
 }
 static struct vol *VOL(struct ioreq *ir) { return (struct vol *)ir->ir_rh; }
+static int vready(struct vol *v);
+/* volume functions, after enter(): a floppy's disk is looked at before its geometry is used */
+static int vchk(struct ioreq *ir) { struct vol *v = VOL(ir); return v && v->fl ? vready(v) : 0; }
 
 /* ---- handle functions ---- */
 static int __cdecl hf_read(struct ioreq *ir)
@@ -824,6 +916,10 @@ static int __cdecl hf_times(struct ioreq *ir)
 }
 
 static int __cdecl fn_unsup(struct ioreq *ir) { ir->ir_error = E_INVFN; return E_INVFN; }
+/* volume functions VFAT.386 does not have (query, disconnect, UNC pipe, ioctl16drive,
+   disk parameters): 32h "not supported", as VFAT answers; IFSMGR then lets MS-DOS do it
+   (IOCTL 440Dh from FORMAT and DISKCOPY, media ID) */
+static int __cdecl fn_nosup(struct ioreq *ir) { ir->ir_error = 0x32; return 0x32; }
 
 struct hmisc { u16 ver; u8 rev, size; void *fn[7]; };
 static struct hmisc hmisc = { 0x314, 1, 7, { hf_seek, hf_close, hf_commit, hf_locks, hf_times, fn_unsup, fn_unsup } };
@@ -838,6 +934,7 @@ static int __cdecl vf_open(struct ioreq *ir)
     u8 act = (u8)ir->ir_options, mode = ir->ir_flags;
     int r, created = 0;
     enter();
+    if (vchk(ir)) return leave(ir, ioerr);
     if (!act || (act & 0x0F) > 2 || (act & 0xE0)) return leave(ir, E_INVFN);
     r = lookup(v, ir->ir_ppath, &f);
     if (r == E_NOPATH) return leave(ir, r);
@@ -850,7 +947,7 @@ static int __cdecl vf_open(struct ioreq *ir)
         if (haswild(f.name)) return leave(ir, E_NOFILE);
         mset(&f.d, 0, sizeof(f.d));
         mcpy(f.d.name, f.name, 11);
-        f.d.attr = (u8)((ir->ir_length & 0x27) | A_ARC);
+        f.d.attr = (u8)(ir->ir_length & A_VOL ? A_VOL : (ir->ir_length & 0x27) | A_ARC);   /* A_VOL: the volume label */
         stamp(&f.d);
         f.d.cdate = f.d.date; f.d.ctime = f.d.time;
         if ((r = dwrite(v, &f, &f.d)) != 0) return leave(ir, r);
@@ -900,6 +997,7 @@ static int __cdecl vf_delete(struct ioreq *ir)
     u32 i, lfn = 0xFFFFFFFFUL;
     int r, any = 0;
     enter();
+    if (vchk(ir)) return leave(ir, ioerr);
     r = lookup(v, ir->ir_ppath, &f);
     if (r == E_NOPATH) return leave(ir, r);
     if (!haswild(f.name)) {
@@ -934,6 +1032,7 @@ static int __cdecl vf_dir(struct ioreq *ir)
     struct found f;
     int r;
     enter();
+    if (vchk(ir)) return leave(ir, ioerr);
     r = lookup(v, ir->ir_ppath, &f);
     if (ir->ir_flags == 2) {                                /* check */
         if (r || !(f.d.attr & A_DIR)) return leave(ir, E_NOPATH);
@@ -991,6 +1090,7 @@ static int __cdecl vf_attrib(struct ioreq *ir)
     struct found f;
     int r;
     enter();
+    if (vchk(ir)) return leave(ir, ioerr);
     r = lookup(v, ir->ir_ppath, &f);
     if (r) return leave(ir, r);
     if (f.exists == 2) return leave(ir, E_ACCESS);
@@ -1013,6 +1113,7 @@ static int __cdecl vf_rename(struct ioreq *ir)
     struct dent d;
     int r;
     enter();
+    if (vchk(ir)) return leave(ir, ioerr);
     r = lookup(v, ir->ir_ppath, &f);
     if (r) return leave(ir, r);
     if (f.exists == 2 || haswild(f.name)) return leave(ir, E_ACCESS);
@@ -1044,6 +1145,7 @@ static int __cdecl vf_flush(struct ioreq *ir)
 {
     struct file *f;
     enter();
+    if (vchk(ir)) return leave(ir, ioerr);
     for (f = files; f; f = f->next) if (f->v == VOL(ir)) file_sync(f);
     return leave(ir, 0);
 }
@@ -1051,8 +1153,10 @@ static int __cdecl vf_flush(struct ioreq *ir)
 static int __cdecl vf_diskinfo(struct ioreq *ir)
 {
     struct vol *v = VOL(ir);
-    u32 tot, fre, spc = 1UL << v->cshift;
+    u32 tot, fre, spc;
     enter();
+    if (v->fl && vready(v)) return leave(ir, ioerr);
+    spc = 1UL << v->cshift;
     if (v->freecnt == 0xFFFFFFFFUL || v->freecnt > v->maxclus) count_free(v);
     tot = v->maxclus - 1;
     fre = v->freecnt;
@@ -1112,6 +1216,7 @@ static int __cdecl vf_search(struct ioreq *ir)
     struct vol *v = VOL(ir);
     u8 *se = ir->ir_data;
     enter();
+    if (vchk(ir)) return leave(ir, ioerr);
     if (ir->ir_flags == 0) {                                /* first */
         struct found f;
         const char *p = ir->ir_ppath, *last = p, *q;
@@ -1153,7 +1258,7 @@ static int __cdecl vf_search(struct ioreq *ir)
 struct vfunc { u16 ver; u8 rev, size; void *fn[13]; };
 static struct vfunc vfunc = { 0x314, 1, 13, {
     vf_delete, vf_dir, vf_attrib, vf_flush, vf_diskinfo, vf_open, vf_rename, vf_search,
-    fn_unsup, fn_unsup, fn_unsup, fn_unsup, fn_unsup } };
+    fn_nosup, fn_nosup, fn_nosup, fn_nosup, fn_nosup } };
 
 /* ---- mount ---- */
 static int wanted(int drive);
@@ -1193,8 +1298,10 @@ static struct vol *vol_parse(struct bdd *b, u32 start, u8 drive, int *err)
     v->datastart = v->rootstart + v->rootsecs;
     v->maxclus = (totsec - v->datastart) / spc + 1;
     v->fat32 = (u8)(rootents == 0 && *(u16 *)(bs + 22) == 0);
-    if (v->fat32 != (v->maxclus >= 65526UL) || v->maxclus < 4086UL ||
-        (!v->fat32 && (v->drive >= 26 || !mapb[v->drive]))) {   /* FAT12, type and size disagree; FAT16 only when we mapped it */
+    v->fl = (u8)(drive < 26 && flb[drive]);
+    v->fat12 = (u8)(v->maxclus < 4086UL);
+    if (v->fat32 != (v->maxclus >= 65526UL) || (v->fat12 && !v->fl) ||
+        (!v->fat32 && !v->fl && (v->drive >= 26 || !mapb[v->drive]))) {   /* FAT12 only on floppies, type and size disagree; FAT16 only when we mapped it */
         vmm_free(v);
         return 0;
     }
@@ -1217,9 +1324,111 @@ static struct vol *vol_parse(struct bdd *b, u32 start, u8 drive, int *err)
 }
 
 
+/* the status line of a drive this driver mounted */
+static void dstat_set(struct vol *v, u8 unit)
+{
+    if (v->drive >= 26) return;
+    st.d[v->drive].state = DS_MOUNTED;
+    st.d[v->drive].fat = (u8)(v->fat32 ? 32 : v->fat12 ? 12 : 16);
+    st.d[v->drive].unit = unit;
+    st.d[v->drive].spcshift = v->cshift;
+    st.d[v->drive].start = v->start;
+    st.d[v->drive].total = v->fl && !v->ok ? 0 : v->maxclus - 1;
+}
+
+/* a floppy volume, once per request: FLOPPY.386 tells whether a disk is in and how many
+   changes it saw; after a change the cache is dropped and the volume read again (open
+   files of the old disk then fail with "invalid disk change") */
+typedef u32 (__cdecl *flmedia_t)(struct bdd *);
+static int vready(struct vol *v)
+{
+    flmedia_t fn;
+    u32 m;
+    if (v->chk == st.requests) { if (!v->ok) { if (!ioerr) ioerr = v->err; return -1; } return 0; }
+    v->chk = st.requests;
+    fn = *(flmedia_t *)((u8 *)v->bdd + 0x74);
+    m = fn(v->bdd);
+    if (!(m & 0x80000000UL)) {
+        if (v->ok || v->gen != 0xFFFFFFFFUL) { cache_discard(v); v->epoch++; }
+        v->ok = 0; v->err = E_NOTREADY; v->gen = 0xFFFFFFFFUL;
+        dstat_set(v, (u8)v->bdd->int13);
+        if (!ioerr) ioerr = E_NOTREADY;
+        return -1;
+    }
+    m &= 0x7FFFFFFFUL;
+    if (m != v->gen) {
+        struct vol *n, keep = *v;
+        int err;
+        cache_discard(v);
+        v->gen = m;
+        v->epoch++;
+        v->ok = 0;
+        n = vol_parse(v->bdd, 0, v->drive, &err);
+        if (n) {
+            keep = *v;
+            *v = *n;
+            v->next = keep.next; v->gen = keep.gen; v->epoch = keep.epoch; v->chk = keep.chk;
+            vmm_free(n);
+            v->ok = 1;
+            count_free(v);
+            logf("fat32: floppy %x: FAT%x, %x clusters\r\n", v->drive, v->fat12 ? 0x12 : 0x16, v->maxclus - 1);
+        } else {
+            v->err = (u8)(ioerr ? ioerr : E_GENERAL);
+            logf("fat32: floppy %x: no FAT file system (%x)\r\n", v->drive, v->err, 0);
+        }
+        (void)keep;
+        dstat_set(v, (u8)v->bdd->int13);
+    }
+    if (!v->ok) { if (!ioerr) ioerr = v->err; return -1; }
+    return 0;
+}
+
 extern u32 __cdecl bd_register(void *bdd);
 extern void __cdecl bd_cmd_fail(void);
 extern void __cdecl bd_sync_nop(void);
+
+/* IFSMGR 3.11 only mounts letters it believes lie on a BlockDev INT 13h drive: CD and
+   floppy letters get a stand-in device (INT 13h number 8Fh down, commands fail) */
+#define NSTAND 10
+static u8 sbdd[NSTAND][0x80];
+static int nstand;
+static struct bdd *standin(const char *name)
+{
+    struct bdd *b;
+    if (nstand >= NSTAND) return 0;
+    b = (struct bdd *)sbdd[nstand];
+    mset(b, 0, sizeof(sbdd[0]));
+    b->major = 3; b->minor = 0x0A; b->type = 5;
+    b->int13 = (u8)(0x8F - nstand);
+    b->flags = 1 | 0x10;
+    b->name = (u32)name;
+    b->maxsec_lo = 1; b->secsize = 512; b->heads = 1; b->cyls = 1; b->spt = 1;
+    *(u32 *)((u8 *)b + 0x28) = (u32)bd_sync_nop;
+    *(u32 *)((u8 *)b + 0x2C) = (u32)bd_cmd_fail;
+    if (bd_register(b)) return 0;
+    nstand++;
+    return b;
+}
+
+/* a floppy letter of IO.SYS (BIOS unit 0/1) on a FLOPPY.386 drive: the first letter of
+   each unit (a single drive's B: is A: again, MS-DOS asks for the disk) */
+static void fl_map(int drv, u8 unit, u8 *flags, u8 *i13, u32 *start)
+{
+    struct bdd *b, *sb;
+    if (unit > 1 || flunit[unit] || !wanted(drv) || start[drv] != 0xFFFFFFFFUL) return;
+    for (b = bd_device_list(); b; b = (struct bdd *)b->next) if (b->int13 == unit && isfloppy(b)) break;
+    if (!b) return;
+    if (!(sb = standin("FAT32FD"))) { logf("fat32: floppy %x: BlockDev refused the stand-in\r\n", drv, 0, 0); return; }
+    start[drv] = 1UL << 16;
+    i13[drv] = sb->int13;
+    flags[drv] |= 0x13;
+    flb[drv] = b;
+    flunit[unit] = (u8)(drv + 1);
+    st.d[drv].state = DS_MAPPED;
+    st.d[drv].fat = 12;
+    st.d[drv].unit = unit;
+    logf("fat32: floppy drive %x: FLOPPY.386 unit %x\r\n", drv, unit, 0);
+}
 
 #include "cdfs.c"
 
@@ -1241,6 +1450,23 @@ static int __cdecl fsd_mount(struct ioreq *ir)
     }
     logf("fat32: mount drive %x start %x bdd %x\r\n", ir->ir_user, ir->ir_pos, (u32)b);
     if (ir->ir_user < 26 && cdv[ir->ir_user]) return leave(ir, cd_mount(ir));   /* CD drive */
+    if (ir->ir_user < 26 && flb[ir->ir_user]) {                                 /* floppy: read at first use */
+        if (!(v = vmm_alloc(sizeof(*v)))) return leave(ir, E_NOMEM);
+        v->bdd = flb[ir->ir_user];
+        v->drive = ir->ir_user;
+        v->fl = 1;
+        v->fat12 = 1;
+        v->gen = 0xFFFFFFFFUL;
+        v->err = E_NOTREADY;
+        v->freecnt = 0xFFFFFFFFUL;
+        v->next = vols;
+        vols = v;
+        ir->ir_rh = (u32)v;
+        ir->ir_aux1 = (u32)&vfunc;
+        dstat_set(v, (u8)v->bdd->int13);
+        logf("fat32: floppy drive %x mounted\r\n", v->drive, 0, 0);
+        return leave(ir, 0);
+    }
     if (!wanted(ir->ir_user) || !b) return leave(ir, E_INVFN);
     v = vol_parse(b, ir->ir_pos, ir->ir_user, &err);
     if (!v) return leave(ir, err);
@@ -1256,14 +1482,7 @@ static int __cdecl fsd_mount(struct ioreq *ir)
     ir->ir_rh = (u32)v;
     ir->ir_aux1 = (u32)&vfunc;
     logf("fat32: drive %x mounted, FAT%x, %x clusters\r\n", v->drive, v->fat32 ? 0x32 : 0x16, v->maxclus - 1);
-    if (v->drive < 26) {
-        st.d[v->drive].state = DS_MOUNTED;
-        st.d[v->drive].fat = (u8)(v->fat32 ? 32 : 16);
-        st.d[v->drive].unit = b->int13;
-        st.d[v->drive].spcshift = v->cshift;
-        st.d[v->drive].start = v->start;
-        st.d[v->drive].total = v->maxclus - 1;
-    }
+    dstat_set(v, b->int13);
     return leave(ir, 0);
 }
 
@@ -1502,6 +1721,7 @@ void __cdecl fsd_device_init(u32 vm, u32 *client)
     mset(cdv, 0, sizeof(cdv)); mset(cdsp, 0, sizeof(cdsp)); mset(cdc, 0, sizeof(cdc)); mset(cds, 0, sizeof(cds)); cduse = 0; cdsnext = 0; cdcmem = 0;
     mset(cache, 0, sizeof(cache)); mset(srch, 0, sizeof(srch)); mset(drives, 0, sizeof(drives));
     mset(mapb, 0, sizeof(mapb)); mset(maps, 0, sizeof(maps));
+    mset(flb, 0, sizeof(flb)); mset(flunit, 0, sizeof(flunit)); mset(sbdd, 0, sizeof(sbdd)); nstand = 0; ioerr = 0; flbad = 0;
     mset(&st, 0, sizeof(st)); st.ver = 1; st.size = sizeof(st); st.swapdrive = 0xFF;
     s = vmm_profile_string("FAT32", "Debug");
     dbg = s && (*s == '1' || *s == 'y' || *s == 'Y' || *s == 'o' || *s == 'O');
@@ -1539,7 +1759,8 @@ void __cdecl fsd_device_init(u32 vm, u32 *client)
         struct bdd *b;
         ddt = (nextp >> 16) * 16 + (nextp & 0xFFFF);
         if ((nextp & 0xFFFF) == 0xFFFF) ddt = 0xFFFF;
-        if (unit < 0x80 || drv >= 26) continue;
+        if (drv >= 26) continue;
+        if (unit < 0x80) { fl_map(drv, unit, flags, i13, start); continue; }
         if (!wanted(drv)) { st.d[drv].state = DS_NOTWANTED; continue; }
         /* the drive's boot sector decides (DDT BPB layouts differ between MS-DOS versions) */
         for (b = bd_device_list(); b; b = (struct bdd *)b->next) if ((b->flags & 1) && b->int13 == unit) break;
@@ -1571,6 +1792,8 @@ void __cdecl fsd_device_init(u32 vm, u32 *client)
     }
     swap_setup(vm, client);
     cdfs_init(vm, client, flags, i13, start);
+    if (vmm_hook_v86_21() || vmm_hook_v86_abs(0x25) || vmm_hook_v86_abs(0x26))
+        logf("fat32: V86 interrupt hook refused\r\n", 0, 0, 0);
     i = ifs_register_mount(fsd_mount);
     logf("fat32: FSD slot %x\r\n", (u32)i, 0, 0);
     /* [FAT32] Pause=N (debugging): spin here so a debugger can see the other VxDs' init code */
@@ -1601,6 +1824,217 @@ static void dos_rebuild_dpbs(u32 vm, u32 *client, int drive)
         if (drive >= 0 && dpb[0] == drive) { dpb[0x18] = 0xFF; logf("fat32: DPB of drive %x marked\r\n", dpb[0], 0, 0); }
         p = *(u32 *)(dpb + 0x19);
     }
+}
+
+/* ---- generic IOCTL (INT 21h 440Dh, categories 08h and 48h) for the drives served here ----
+   IFSMGR 3.11 fails them for an FSD's drive without asking the FSD, so FORMAT, DISKCOPY
+   and the media ID (DIR's serial number) would not work. They go to the drive's MS-DOS
+   block device driver (IO.SYS), as MS-DOS itself passes them: request header (command 13h)
+   on the V86 stack, the driver's strategy and interrupt routines called in V86 mode; its
+   INT 13h calls reach the disk as usual (floppies: FLOPPY.386, whose change count then
+   tells FAT32.386 to read the volume again). Volume locks (4Ah/4Bh, 6Ah/6Bh) succeed as
+   in MS-DOS without Windows. INT 21h 6900h/6901h (get/set media ID) go the same way. */
+extern void __cdecl v86_devcall(u32 vm, u32 *client, u32 seg, u32 strat, u32 intr, u32 es, u32 bx);
+
+static int ours(int drv)
+{
+    struct vol *v;
+    if (drv < 0 || drv >= 26) return 0;
+    if (flb[drv]) return 1;
+    for (v = vols; v; v = v->next) if (v->drive == drv) return 1;
+    return 0;
+}
+
+/* ---- absolute disk read/write (INT 25h/26h; INT 21h 7305h) for the drives served here ----
+   IFSMGR 3.11 fails them for an FSD's drives too (FORMAT writes the boot sector so).
+   Sectors are relative to the volume; they go through BlockDev like the file system's
+   own, through the bounce buffer. After a write the volume's cache is dropped, and a
+   floppy (or a volume whose system area was written) is read again at the next request. */
+static int absio(int drv, u32 sec, u32 n, u32 lin, int wr)
+{
+    struct bdd *b = 0;
+    struct vol *v;
+    u32 start = 0, k;
+    int r = 0;
+    for (v = vols; v; v = v->next) if (v->drive == drv) break;
+    if (drv < 26 && flb[drv]) b = flb[drv];
+    else if (v) { b = v->bdd; start = v->start; }
+    if (!b) return -1;
+    vmm_sem_wait(fsdsem);
+    ioerr = 0; flbad = 0;
+    if (cache_flush()) r = -1;
+    for (k = 0; !r && k < n; ) {
+        u32 c = n - k > BOUNCE / 512 ? BOUNCE / 512 : n - k;
+        if (wr) mcpy(bounce, (u8 *)lin + k * 512, c * 512);
+        if (disk_io(b, start + sec + k, c, bounce, wr)) { r = -1; break; }
+        if (!wr) mcpy((u8 *)lin + k * 512, bounce, c * 512);
+        k += c;
+    }
+    if (wr && v) {
+        cache_discard(v);
+        v->freecnt = 0xFFFFFFFFUL;
+        if (v->fl || sec < v->datastart) v->gen = 0xFFFFFFFFUL;
+    }
+    if (r) r = ioerr == E_WRPROT ? 0x0300 : ioerr == E_NOTREADY ? 0x8002 : 0x040C;
+    ioerr = 0; flbad = 0;
+    vmm_sem_signal(fsdsem);
+    return r;
+}
+
+u32 __cdecl fsd_int2526(u32 intno, u32 vm, u32 *client)
+{
+    u32 hi = *(u32 *)(vm + 4), ds = *(u16 *)((u8 *)client + 0x3C), bx = client[4] & 0xFFFF;
+    u32 sec, n, buf, sp, ss;
+    int drv = (int)(client[7] & 0xFF), r;
+    if (!ours(drv)) return 1;
+    if ((client[6] & 0xFFFF) == 0xFFFF) {           /* DS:BX: sector (dword), count, buffer */
+        u8 *pk = (u8 *)(hi + ds * 16 + bx);
+        u32 fp = *(u32 *)(pk + 6);
+        sec = *(u32 *)pk;
+        n = *(u16 *)(pk + 4);
+        buf = hi + (fp >> 16) * 16 + (fp & 0xFFFF);
+    } else {
+        sec = client[5] & 0xFFFF;
+        n = client[6] & 0xFFFF;
+        buf = hi + ds * 16 + bx;
+    }
+    r = absio(drv, sec, n, buf, intno == 0x26);
+    if (r < 0) return 1;
+    if (r) { client[7] = (client[7] & 0xFFFF0000UL) | (u32)r; client[11] |= 1; }
+    else client[11] &= ~1UL;
+    /* INT 25h/26h return with the flags still on the stack */
+    ss = *(u16 *)((u8 *)client + 0x34);
+    sp = (client[12] - 2) & 0xFFFF;
+    *(u16 *)(hi + ss * 16 + sp) = (u16)client[11];
+    client[12] = (client[12] & 0xFFFF0000UL) | sp;
+    return 0;
+}
+
+/* the volume label entry of the root directory: create (or rename) / delete */
+static int label_op(int drv, const u8 *name, int create)
+{
+    struct vol *v;
+    struct diter it;
+    struct dent *d, nd;
+    struct found f;
+    u32 i;
+    int r = 0, done = 0;
+    for (v = vols; v && v->drive != drv; v = v->next) ;
+    if (!v) return -1;
+    vmm_sem_wait(fsdsem);
+    st.requests++; ioerr = 0; flbad = 0;
+    if (v->fl && vready(v)) r = -1;
+    else {
+        dinit(&it, v, rootdir(v));
+        for (i = 0; (d = dget(&it, i, 0)) != 0 && d->name[0]; i++) {
+            if (d->name[0] == 0xE5 || d->attr == A_LFN || !(d->attr & A_VOL)) continue;
+            if (create) { mcpy(d->name, name, 11); stamp(d); done = 1; }
+            else d->name[0] = 0xE5;
+            dmark(&it);
+            if (create) break;
+        }
+        if (create && !done) {
+            mset(&nd, 0, sizeof(nd));
+            mcpy(nd.name, name, 11);
+            nd.attr = A_VOL;
+            stamp(&nd);
+            if (dfind(v, rootdir(v), nd.name, &f, A_VOL) == 0 || dwrite(v, &f, &nd)) r = -1;
+        }
+    }
+    if (cache_flush()) r = -1;
+    ioerr = 0; flbad = 0;
+    vmm_sem_signal(fsdsem);
+    return r;
+}
+
+u32 __cdecl fsd_int21(u32 vm, u32 *client)
+{
+    u32 ax = client[7] & 0xFFFF, cx = client[6] & 0xFFFF, hi = *(u32 *)(vm + 4), p, n;
+    int drv = (int)(client[4] & 0xFF) - 1;
+    u8 minor = (u8)cx, cat = (u8)(cx >> 8), *rh, *dpb = 0;
+    struct v86regs r;
+    u32 sp, ss;
+    if (ax == 0x7305 && (cx == 0xFFFF)) {            /* extended absolute read/write: DL drive (1 = A:), SI 1 = write */
+        u32 ds = *(u16 *)((u8 *)client + 0x3C);
+        u8 *pk = (u8 *)(hi + ds * 16 + (client[4] & 0xFFFF));
+        u32 fp = *(u32 *)(pk + 6);
+        int d = (int)(client[5] & 0xFF) - 1, rr;
+        if (d < 0 || !ours(d)) return 1;
+        rr = absio(d, *(u32 *)pk, *(u16 *)(pk + 4), hi + (fp >> 16) * 16 + (fp & 0xFFFF), (int)(client[1] & 1));
+        if (rr < 0) return 1;
+        if (rr) { client[7] = (client[7] & 0xFFFF0000UL) | (u32)(rr & 0xFF); client[11] |= 1; }
+        else client[11] &= ~1UL;
+        return 0;
+    }
+    if ((ax >> 8) == 0x16 || (ax >> 8) == 0x13) {        /* extended FCB with the volume attribute */
+        u32 ds = *(u16 *)((u8 *)client + 0x3C);
+        u8 *fcb = (u8 *)(hi + ds * 16 + (client[5] & 0xFFFF));
+        int d;
+        if (fcb[0] != 0xFF || !(fcb[6] & A_VOL)) return 1;
+        d = fcb[7] - 1;
+        if (d < 0) { mset(&r, 0, sizeof(r)); r.eax = 0x1900; v86_int(vm, client, 0x21, &r); d = (int)(r.eax & 0xFF); }
+        if (!ours(d)) return 1;
+        client[7] = (client[7] & 0xFFFFFF00UL) | (label_op(d, fcb + 8, (ax >> 8) == 0x16) ? 0xFF : 0);
+        return 0;
+    }
+    if (ax == 0x4411 && drv >= 0 && ours(drv) && (cat == 0x08 || cat == 0x48)) {
+        /* "is 440Dh with this CX supported?": as the driver would say (MS-DOS asks it too) */
+        static const u8 sup[] = { 0x40, 0x41, 0x42, 0x46, 0x47, 0x4A, 0x4B, 0x60, 0x61, 0x62, 0x66, 0x67, 0x68, 0x6A, 0x6B };
+        int k;
+        for (k = 0; k < (int)sizeof(sup) && sup[k] != minor; k++) ;
+        if (k < (int)sizeof(sup)) { client[7] &= 0xFFFF0000UL; client[11] &= ~1UL; }
+        else { client[7] = (client[7] & 0xFFFF0000UL) | 1; client[11] |= 1; }
+        return 0;
+    }
+    if ((ax == 0x6900 || ax == 0x6901) && drv >= 0 && ours(drv)) {     /* get/set media ID */
+        cat = 0x08;
+        minor = (u8)(ax == 0x6900 ? 0x66 : 0x46);
+        cx = 0x0800 | minor;
+    } else if (ax != 0x440D || (cat != 0x08 && cat != 0x48) || drv < 0 || !ours(drv)) return 1;
+    if (minor == 0x4A || minor == 0x4B || minor == 0x6A || minor == 0x6B) {
+        client[11] &= ~1UL;
+        return 0;
+    }
+    /* the drive's DPB: device header at +13h, unit at +1 */
+    mset(&r, 0, sizeof(r)); r.eax = 0x5200; v86_int(vm, client, 0x21, &r);
+    p = *(u32 *)(hi + r.es * 16 + (r.ebx & 0xFFFF));
+    for (n = 0; n < 32 && (p & 0xFFFF) != 0xFFFF; n++) {
+        u8 *d = (u8 *)(hi + (p >> 16) * 16 + (p & 0xFFFF));
+        if (d[0] == drv) { dpb = d; break; }
+        p = *(u32 *)(d + 0x19);
+    }
+    if (!dpb) return 1;
+    {
+        u32 dev = *(u32 *)(dpb + 0x13);
+        u8 *dh = (u8 *)(hi + (dev >> 16) * 16 + (dev & 0xFFFF));
+        if (!(*(u16 *)(dh + 4) & 0x40)) return 1;              /* no generic IOCTL: MS-DOS's answer */
+        ss = *(u16 *)((u8 *)client + 0x34);
+        sp = client[12] & 0xFFFF;
+        client[12] = (client[12] & 0xFFFF0000UL) | ((sp - 64) & 0xFFFE);
+        rh = (u8 *)(hi + ss * 16 + ((sp - 64) & 0xFFFE));
+        mset(rh, 0, 24);
+        rh[0] = 23;
+        rh[1] = dpb[1];
+        rh[2] = 0x13;
+        rh[0x0D] = cat;
+        rh[0x0E] = minor;
+        *(u16 *)(rh + 0x0F) = (u16)client[1];                  /* SI */
+        *(u16 *)(rh + 0x11) = (u16)client[0];                  /* DI */
+        *(u16 *)(rh + 0x13) = (u16)client[5];                  /* DS:DX: the parameter block */
+        *(u16 *)(rh + 0x15) = *(u16 *)((u8 *)client + 0x3C);
+        v86_devcall(vm, client, dev >> 16, *(u16 *)(dh + 6), *(u16 *)(dh + 8), ss, (sp - 64) & 0xFFFE);
+        client[12] = (client[12] & 0xFFFF0000UL) | sp;
+        if (minor == 0x46 || minor == 0x40 || minor == 0x41 || minor == 0x42) {   /* the disk changed under us */
+            struct vol *v;
+            for (v = vols; v; v = v->next) if (v->drive == drv) { cache_discard(v); v->gen = 0xFFFFFFFFUL; v->freecnt = 0xFFFFFFFFUL; }
+        }
+        if (*(u16 *)(rh + 3) & 0x8000) {
+            client[7] = (client[7] & 0xFFFF0000UL) | ((rh[3] & 0x0F) + 0x13);
+            client[11] |= 1;
+            logf("fat32: drive %x: IOCTL 440D %x: driver error %x\r\n", drv, cx, rh[3]);
+        } else client[11] &= ~1UL;
+    }
+    return 0;
 }
 
 void __cdecl fsd_system_exit(u32 vm, u32 *client)

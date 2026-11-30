@@ -215,6 +215,93 @@ _ifs_dostime:
         pop ecx
         ret
 
+; V86 INT 21h hook (generic IOCTL for our drives): EAX = 21h, EBX = VM, EBP = client.
+; fsd_int21 returns 0 when it served the call (CF clear), 1 to pass it on (CF set).
+extern _fsd_int21
+global _thk_int21
+_thk_int21:
+        pushad
+        cld
+        push ebp
+        push ebx
+        call _fsd_int21
+        add esp, 8
+        bt eax, 0
+        popad
+        ret
+
+; V86 INT 25h / 26h hook: EAX = interrupt, EBX = VM, EBP = client.
+; fsd_int2526(intno, vm, client): 0 served, 1 pass on
+extern _fsd_int2526
+global _thk_int2526
+_thk_int2526:
+        pushad
+        cld
+        push ebp
+        push ebx
+        push eax
+        call _fsd_int2526
+        add esp, 12
+        bt eax, 0
+        popad
+        ret
+
+; u32 vmm_hook_v86_abs(u32 intno): 0 = hooked (thk_int2526)
+global _vmm_hook_v86_abs
+_vmm_hook_v86_abs:
+        push esi
+        mov eax, [esp+8]
+        mov esi, _thk_int2526
+        VxDCall 00010041h       ; Hook_V86_Int_Chain
+        sbb eax, eax
+        pop esi
+        ret
+
+; u32 vmm_hook_v86_21(void): 0 = hooked
+global _vmm_hook_v86_21
+_vmm_hook_v86_21:
+        push esi
+        mov eax, 21h
+        mov esi, _thk_int21
+        VxDCall 00010041h       ; Hook_V86_Int_Chain
+        sbb eax, eax
+        pop esi
+        ret
+
+; void v86_devcall(u32 vm, u32 *client, u32 seg, u32 strategy, u32 interrupt, u32 es, u32 bx):
+; an MS-DOS device driver's strategy and interrupt routines, ES:BX = request header
+global _v86_devcall
+_v86_devcall:
+        pushad
+        mov ebx, [esp+36]
+        mov ebp, [esp+40]
+        sub esp, 6Ch
+        mov edi, esp
+        VxDCall VMM_Save_Client_State
+        VxDCall VMM_Begin_Nest_V86_Exec
+        mov eax, [esp+6Ch+56]
+        mov [ebp+38h], ax       ; ES
+        mov eax, [esp+6Ch+60]
+        mov [ebp+10h], eax      ; EBX
+        mov ecx, [esp+6Ch+44]
+        mov edx, [esp+6Ch+48]
+        VxDCall 00010048h       ; Simulate_Far_Call (CX:EDX)
+        VxDCall 00010085h       ; Resume_Exec
+        mov eax, [esp+6Ch+56]
+        mov [ebp+38h], ax
+        mov eax, [esp+6Ch+60]
+        mov [ebp+10h], eax
+        mov ecx, [esp+6Ch+44]
+        mov edx, [esp+6Ch+52]
+        VxDCall 00010048h
+        VxDCall 00010085h
+        VxDCall VMM_End_Nest_Exec
+        mov esi, esp
+        VxDCall VMM_Restore_Client_State
+        add esp, 6Ch
+        popad
+        ret
+
 ; void v86_int(u32 vm, u32 *client, int intno, struct v86regs *r)
 ; r: eax, ebx, ecx, edx, esi, edi, ds, es, flags (u32 each)
 global _v86_int

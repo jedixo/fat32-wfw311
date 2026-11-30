@@ -76,11 +76,38 @@ CD/DVD drives (cdfs.c): ISO 9660 in 32-bit code
   MSCDEX has the drive again in MS-DOS.
 - [FAT32] CD=0 leaves the CD drives with MSCDEX.
 
+Floppy drives (FAT12), with FLOPPY.386 (ports\floppy)
+- FLOPPY.386 drives the floppy controller in 32-bit code and registers each drive with
+  BlockDev; after its descriptor (+70h) come 'FLPY' and a function telling whether a
+  disk is in and how many changes it has seen. FAT32.386 maps the first letter of each
+  floppy unit (IO.SYS's drive data tables) with a stand-in BlockDev device, as the CD
+  letters, and IFSMGR mounts it through FAT32.386.
+- A floppy volume is read at its first use, and the disk is looked at once per request
+  (before its geometry is used): after a change the cache is dropped and the volume
+  read again from the boot sector (FAT12 or FAT16, any cluster size); files opened on
+  the old disk then fail with "invalid disk change" (22h). No disk: "not ready" (15h),
+  a write-protected disk: "write protect" (13h), an unformatted one: general failure.
+- FAT12 entries (12 bits, one in two across a sector boundary) in the FAT functions.
+
+MS-DOS disk functions IFSMGR 3.11 refuses for an FSD's drives
+- IFSMGR fails these for drives an FSD serves, without asking the FSD, so FORMAT,
+  DISKCOPY, LABEL and DIR's serial number did not work on them. FAT32.386 hooks V86
+  INT 21h, 25h and 26h (before IFSMGR) for the drives it serves:
+  - generic IOCTL (440Dh, categories 08h and 48h) and get/set media ID (6900h/6901h):
+    to the drive's MS-DOS block device driver (IO.SYS), as MS-DOS passes them: request
+    header (command 13h) on the V86 stack, the driver's strategy and interrupt
+    routines in V86 mode. Volume locks succeed as in MS-DOS without Windows. 4411h
+    (is this IOCTL supported?) is answered for those;
+  - absolute disk read/write (INT 25h/26h, INT 21h 7305h): through BlockDev, as the
+    file system's own I/O; a write drops the volume's cache;
+  - volume labels through extended FCBs (INT 21h 16h create, 13h delete with
+    attribute 08h): the root directory's label entry.
+
 Status: FAT32.CPL (cpl\, Control Panel "32-bit File System")
 - FAT32.386 has device ID 3F32h and a PM/V86 API (INT 2Fh AX=1684h BX=3F32h):
   AX=0 version (0100h), AX=1 copies the status block (struct fstat in fat32.c, 26
   drive entries) to ES:DI, CX bytes at most; AX = bytes copied.
-- The applet lists each hard disk drive with its FAT type, size, free space, cluster
+- The applet lists each hard disk and floppy drive with its FAT type, size, free space, cluster
   size, BIOS drive and access (32-bit by FAT32.386, or why not), the permanent swap
   file, and the counters (requests, KB read/written, cache hit rate, disk errors).
 - cpl\build.sh (Open Watcom 16-bit) -> fat32.cpl; mkicon.py draws its icon.
@@ -105,7 +132,13 @@ Limits (this version)
   SHARE.EXE from CONFIG.SYS (kept as CONFIG.SHR).
 - INT 21h 36h free space is scaled to 16-bit counts as MS-DOS 7.1 does (max 2 GB).
 - The WfW Control Panel's "File Access: 16-Bit" line asks VFAT, not IFSMGR.
+- FORMAT in an MS-DOS window under Windows prints "0 bytes total disk space" in its
+  summary (it reads MS-DOS's drive parameter block, which does not see the new disk
+  while Windows runs); the disk itself is right.
 
+Floppies (QEMU, 1.44M drive, FLOPPY.386): see FLOPPY.386's README (copies, MD/DEL/REN,
+CHKDSK clean, disk swap, no disk, write protect, FORMAT /F:720 /V with serial and label,
+two Windows sessions). DIR shows the serial number of C: and A: (media ID).
 Tested (QEMU, WINDISK /FASTIDE): 300 MB FAT32 D: and 2 GB FAT16 C:, both mounted;
 dir/type/copy/md/ren/del/fc of 92 DLLs under Windows; MS-DOS CHKDSK and FC after
 leaving Windows: no errors, no differences; permanent swap file on the FAT32 drive

@@ -73,6 +73,19 @@ Under WfW 3.11, every CD access normally runs MSCDEX and a real-mode CD driver i
 - At Windows' exit the letter's CDS entry is put back, so MSCDEX has the drive again in MS-DOS.
 - `[FAT32] CD=0` turns it off.
 
+## Floppy drives
+
+With [FLOPPY.386](https://github.com/jedixo/floppy-wfw311), which drives the floppy controller in 32-bit code, FAT32.386 also serves A: and B: (FAT12):
+- **How:** FLOPPY.386 registers each drive with BlockDev and puts a media-change function after the descriptor. FAT32.386 maps the floppy letters with stand-in devices, as for CDs, and IFSMGR mounts them through FAT32.386.
+- **Disk changes:** the disk is looked at once per request. After a change the volume is read again, and files opened on the old disk fail with "invalid disk change". No disk gives "not ready"; a write-protected disk gives "write protect".
+
+## MS-DOS disk functions
+
+IFSMGR 3.11 refuses some MS-DOS calls for any drive an FSD serves, without asking the FSD. FAT32.386 hooks V86 INT 21h, 25h and 26h ahead of IFSMGR for its drives, so FORMAT, DISKCOPY, LABEL and DIR's serial number work:
+- **Generic IOCTL** (440Dh, categories 08h/48h) and **get/set media ID** (6900h/6901h): passed to the drive's MS-DOS block device driver, as MS-DOS does. 4411h ("is this supported?") is answered.
+- **Absolute disk read/write** (INT 25h/26h, 7305h): through BlockDev.
+- **Volume labels** through extended FCBs (16h/13h with attribute 08h).
+
 ## How it works
 
 The full notes are in `README.TXT`. In short:
@@ -94,6 +107,7 @@ The full notes are in `README.TXT`. In short:
 - **Names:** 8.3 names only. Long-name entries are removed with their file (delete, rename).
 - **Sharing:** file sharing modes and byte-range locks go through WfW's VSHARE.386 (as with VFAT). `test/shrt.c` gives the same results as MS-DOS with SHARE. Conflicts reach MS-DOS programs as error 05h, which is IFSMGR's translation and the same with VFAT. Renaming or deleting an open file is refused.
 - **Free space:** INT 21h 36h reports free space scaled to 16-bit counts, as MS-DOS 7.1 does for FAT32 (at most 2 GB).
+- **FORMAT's summary:** in an MS-DOS window under Windows it prints "0 bytes total disk space", because it reads MS-DOS's drive parameter block, which does not see the new disk. The disk itself is right.
 - **Testing:** in QEMU (PIIX3 IDE and ICH9 AHCI with WINDISK):
   - FAT32 and FAT16 boot drives and a FAT32 second drive;
   - XCOPY of 837 files, DELTREE, and copy-and-compare of 92 DLLs under Windows and in MS-DOS afterwards;

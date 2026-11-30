@@ -30,7 +30,6 @@ static int mcmp_(const void *a, const char *b, u32 n)
     return 0;
 }
 
-#define E_NOTREADY 0x15
 #define NCDDRV 8
 struct cdvol {
     u32 magic;                  /* 'CDFS' */
@@ -49,7 +48,6 @@ static struct cdvol *cdv[26];   /* by drive */
 #define CDSLEN 0x58
 static u8 *cdsp[26];            /* MS-DOS's CDS of the drive (linear, in the system VM) */
 static u8 cdssave[26][CDSLEN];
-static u8 cdbdd[NCDDRV][0x80];
 
 /* ---- sectors: a few cached (directories), file data in runs through the bounce buffer ---- */
 #define NCDC 16
@@ -743,7 +741,7 @@ static void cdfs_init(u32 vm, u32 *client, u8 *flags, u8 *i13, u32 *start)
         u8 sub = p[i * 5], letter = p[0xA0 + i];
         u32 fp = *(u32 *)(p + i * 5 + 1);
         u8 *hdr = (u8 *)(hi + (fp >> 16) * 16 + (fp & 0xFFFF));
-        struct bdd *b = (struct bdd *)cdbdd[ndrv];
+        struct bdd *b;
         struct cdvol *v;
         if (letter >= 26 || mcmp_(hdr + 10, "WINCD001", 8)) continue;
         if (wd_cd_lookup(sub, &info)) { logf("fat32: CD %x: WINDISK has no unit %x\r\n", letter, sub, 0); continue; }
@@ -753,15 +751,7 @@ static void cdfs_init(u32 vm, u32 *client, u8 *flags, u8 *i13, u32 *start)
         v->magic = CDMAGIC;
         v->h = info.handle;
         v->drive = letter;
-        mset(b, 0, sizeof(cdbdd[0]));
-        b->major = 3; b->minor = 0x0A; b->type = 5;
-        b->int13 = (u8)(0x8F - ndrv);
-        b->flags = 1 | 0x10;
-        b->name = (u32)"FAT32CD";
-        b->maxsec_lo = 1; b->secsize = 512; b->heads = 1; b->cyls = 1; b->spt = 1;
-        *(u32 *)((u8 *)b + 0x28) = (u32)bd_sync_nop;
-        *(u32 *)((u8 *)b + 0x2C) = (u32)bd_cmd_fail;
-        if (bd_register(b)) { vmm_free(v); logf("fat32: CD %x: BlockDev refused\r\n", letter, 0, 0); continue; }
+        if (!(b = standin("FAT32CD"))) { vmm_free(v); logf("fat32: CD %x: BlockDev refused\r\n", letter, 0, 0); continue; }
         start[letter] = 1UL << 16;
         i13[letter] = b->int13;
         flags[letter] |= 0x13;
