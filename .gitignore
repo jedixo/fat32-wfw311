@@ -1,0 +1,8 @@
+obj/
+*.obj
+*.lnk
+*.map
+*.res
+*.ico
+cpl/fat32.cpl
+/FAT32.386

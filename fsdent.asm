@@ -1,0 +1,300 @@
+; fsdent.asm - FAT32.386: DDB, control dispatch and VMM/VxD service wrappers (cdecl)
+; for the FAT32 file system driver for Windows for Workgroups 3.11's IFSMGR.
+        bits 32
+
+%macro VxDCall 1
+        int 20h
+        dd %1
+%endmacro
+
+VMM_Get_Sys_VM_Handle   equ 00010003h
+VMM_Create_Semaphore    equ 00010025h
+VMM_Wait_Semaphore      equ 00010027h
+VMM_Signal_Semaphore    equ 00010028h
+VMM__HeapAllocate       equ 0001004Fh
+VMM__HeapFree           equ 00010051h
+VMM_Begin_Nest_V86_Exec equ 00010082h
+VMM_Exec_Int            equ 00010084h
+VMM_End_Nest_Exec       equ 00010086h
+VMM_Save_Client_State   equ 0001008Dh
+VMM_Restore_Client_State equ 0001008Eh
+VMM_Get_Profile_String  equ 000100B3h
+BlockDev_Get_Device_List equ 00100003h
+BlockDev_Send_Command   equ 00100004h
+IFSMgr_Get_Version      equ 04840000h
+IFSMgr_RegisterMount    equ 04840001h
+IFSMgr_Get_DOSTime      equ 04840007h
+
+segment _LTEXT public class=CODE use32 align=16
+segment _LDATA public class=CODE use32 align=16
+
+extern _fsd_device_init
+extern _fsd_system_exit
+extern _fsd_api
+
+segment _LDATA
+global FAT32_DDB
+FAT32_DDB:
+        dd 0                    ; next
+        dw 030Ah                ; SDK version
+        dw 3F32h                ; device id (for the PM API: INT 2Fh AX=1684h)
+        db 1, 0                 ; version 1.0
+        dw 0                    ; flags
+        db 'FAT32   '           ; name
+        dd 0A0011100h           ; init order: after IFSMGR (A0011000h)
+        dd Control
+        dd Api, Api             ; V86/PM API (status for FAT32.CPL)
+        dd 0, 0                 ; V86/PM API CS:IP
+        dd 0                    ; reference data
+        dd 0, 0                 ; services
+
+segment _LTEXT
+; EAX = message, EBX = VM, EBP = client registers
+Control:
+        cmp eax, 1              ; Device_Init
+        je .init
+        cmp eax, 5              ; System_Exit
+        je .exit
+        clc
+        ret
+.init:  pushad
+        push ebp
+        push ebx
+        call _fsd_device_init
+        add esp, 8
+        popad
+        clc
+        ret
+.exit:  pushad
+        push ebp
+        push ebx
+        call _fsd_system_exit
+        add esp, 8
+        popad
+        clc
+        ret
+
+; V86/PM API: EBX = VM, EBP = client registers -> fsd_api(client, linear of ES:DI)
+Api:    pushad
+        mov ax, 3810h           ; client ES : client EBX (VFAT's drive list call)
+        VxDCall 0001001Ch       ; Map_Flat
+        push eax
+        mov ax, 3800h           ; client ES : client EDI
+        VxDCall 0001001Ch
+        push eax
+        push ebp
+        call _fsd_api
+        add esp, 12
+        popad
+        ret
+
+; void *vmm_alloc(u32 size): zeroed, locked heap memory
+global _vmm_alloc
+_vmm_alloc:
+        push 1                  ; HEAPZEROINIT
+        push dword [esp+8]
+        VxDCall VMM__HeapAllocate
+        add esp, 8
+        ret
+
+global _vmm_free
+_vmm_free:
+        push 0
+        push dword [esp+8]
+        VxDCall VMM__HeapFree
+        add esp, 8
+        ret
+
+; u32 vmm_sem_create(void)
+global _vmm_sem_create
+_vmm_sem_create:
+        xor ecx, ecx
+        VxDCall VMM_Create_Semaphore
+        jnc .ok
+        xor eax, eax
+.ok:    ret
+
+global _vmm_sem_wait
+_vmm_sem_wait:
+        mov eax, [esp+4]
+        mov ecx, 1              ; Block_Svc_Ints
+        VxDCall VMM_Wait_Semaphore
+        ret
+
+global _vmm_sem_signal
+_vmm_sem_signal:
+        mov eax, [esp+4]
+        VxDCall VMM_Signal_Semaphore
+        ret
+
+; const char *vmm_profile_string(const char *section, const char *key): NULL if absent
+global _vmm_profile_string
+_vmm_profile_string:
+        push esi
+        push edi
+        mov esi, [esp+12]
+        mov edi, [esp+16]
+        xor edx, edx
+        VxDCall VMM_Get_Profile_String
+        jnc .ok
+        xor edx, edx
+.ok:    mov eax, edx
+        pop edi
+        pop esi
+        ret
+
+; const char *vmm_profile_next(const char *prev, const char *key): the next value of a
+; repeated key (device=) in the same section, NULL at the end
+global _vmm_profile_next
+_vmm_profile_next:
+        push edi
+        mov edx, [esp+8]
+        mov edi, [esp+12]
+        VxDCall 000100B4h       ; Get_Next_Profile_String
+        jnc .ok
+        xor edx, edx
+.ok:    mov eax, edx
+        pop edi
+        ret
+
+; void *bd_device_list(void): the first BlockDev device descriptor
+global _bd_device_list
+_bd_device_list:
+        push edi
+        VxDCall BlockDev_Get_Device_List
+        mov eax, edi
+        pop edi
+        ret
+
+; void bd_send(void *bdd, void *bcb): the completion routine signals the semaphore
+; the command block keeps at +20h (BD_CB_Reserved_Client)
+global _bd_send
+_bd_send:
+        push esi
+        push edi
+        mov edi, [esp+12]
+        mov esi, [esp+16]
+        mov dword [esi+0Ch], bd_done
+        VxDCall BlockDev_Send_Command
+        pop edi
+        pop esi
+        ret
+bd_done:
+        push eax
+        mov eax, [esi+20h]
+        VxDCall VMM_Signal_Semaphore
+        pop eax
+        ret
+
+; u32 ifs_get_version(void): the VxD call at ifs_gv_site is dynamically linked by VMM on
+; first use; fsd_device_init reads the patched call to find IFSMGR's service table
+global _ifs_get_version
+global _ifs_gv_site
+_ifs_get_version:
+_ifs_gv_site:
+        VxDCall IFSMgr_Get_Version
+        ret
+
+; int ifs_register_mount(void *proc): FSD slot
+global _ifs_register_mount
+_ifs_register_mount:
+        push 0
+        push 16h                ; IFS interface version of WfW 3.11
+        push dword [esp+12]
+        VxDCall IFSMgr_RegisterMount
+        add esp, 12
+        ret
+
+; u32 ifs_dostime(void): date << 16 | time
+global _ifs_dostime
+_ifs_dostime:
+        push ecx
+        push edx
+        VxDCall IFSMgr_Get_DOSTime
+        pop edx
+        pop ecx
+        ret
+
+; void v86_int(u32 vm, u32 *client, int intno, struct v86regs *r)
+; r: eax, ebx, ecx, edx, esi, edi, ds, es, flags (u32 each)
+global _v86_int
+_v86_int:
+        pushad
+        mov ebx, [esp+36]
+        mov ebp, [esp+40]
+        sub esp, 6Ch
+        mov edi, esp
+        VxDCall VMM_Save_Client_State
+        VxDCall VMM_Begin_Nest_V86_Exec
+        mov esi, [esp+6Ch+48]
+        mov eax, [esi]
+        mov [ebp+1Ch], eax
+        mov eax, [esi+4]
+        mov [ebp+10h], eax
+        mov eax, [esi+8]
+        mov [ebp+18h], eax
+        mov eax, [esi+12]
+        mov [ebp+14h], eax
+        mov eax, [esi+16]
+        mov [ebp+4], eax
+        mov eax, [esi+20]
+        mov [ebp+0], eax
+        mov eax, [esi+24]
+        mov [ebp+3Ch], ax
+        mov eax, [esi+28]
+        mov [ebp+38h], ax
+        mov eax, [esp+6Ch+44]
+        VxDCall VMM_Exec_Int
+        mov esi, [esp+6Ch+48]
+        mov eax, [ebp+1Ch]
+        mov [esi], eax
+        mov eax, [ebp+10h]
+        mov [esi+4], eax
+        mov eax, [ebp+18h]
+        mov [esi+8], eax
+        mov eax, [ebp+14h]
+        mov [esi+12], eax
+        mov eax, [ebp+4]
+        mov [esi+16], eax
+        mov eax, [ebp+0]
+        mov [esi+20], eax
+        movzx eax, word [ebp+3Ch]
+        mov [esi+24], eax
+        movzx eax, word [ebp+38h]
+        mov [esi+28], eax
+        mov eax, [ebp+2Ch]
+        mov [esi+32], eax
+        VxDCall VMM_End_Nest_Exec
+        mov esi, esp
+        VxDCall VMM_Restore_Client_State
+        add esp, 6Ch
+        popad
+        ret
+
+; u32 vmm_temp_v86(u32 size): V86 linear address of a temporary buffer (init only), 0 = none
+global _vmm_temp_v86
+_vmm_temp_v86:
+        push 0
+        push dword [esp+8]
+        VxDCall 000100A9h       ; _Allocate_Temp_V86_Data_Area
+        add esp, 8
+        ret
+
+global _vmm_temp_v86_free
+_vmm_temp_v86_free:
+        VxDCall 000100AAh       ; _Free_Temp_V86_Data_Area
+        ret
+
+; const char *vmm_config_dir(void): the Windows directory, with a trailing backslash
+global _vmm_config_dir
+_vmm_config_dir:
+        VxDCall 000100B7h       ; Get_Config_Directory
+        mov eax, edx
+        ret
+
+; byte out to the debug port (QEMU -debugcon)
+global _dbg_out
+_dbg_out:
+        mov al, [esp+4]
+        out 0E9h, al
+        ret
