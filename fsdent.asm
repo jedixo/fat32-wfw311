@@ -285,12 +285,60 @@ _vmm_temp_v86_free:
         VxDCall 000100AAh       ; _Free_Temp_V86_Data_Area
         ret
 
+; u32 vmm_ms(void): milliseconds since Windows started
+global _vmm_ms
+_vmm_ms:
+        VxDCall 0001003Fh       ; Get_System_Time
+        ret
+
 ; const char *vmm_config_dir(void): the Windows directory, with a trailing backslash
 global _vmm_config_dir
 _vmm_config_dir:
         VxDCall 000100B7h       ; Get_Config_Directory
         mov eax, edx
         ret
+
+; u32 bd_register(void *bdd): 0 = registered (BlockDev_Register_Device, init only)
+global _bd_register
+_bd_register:
+        push edi
+        mov edi, [esp+8]
+        VxDCall 00100001h
+        sbb eax, eax
+        pop edi
+        ret
+
+; BlockDev command procedure of the CD test device: every command fails (BDS_Media_Error)
+global _bd_cmd_fail
+_bd_cmd_fail:
+        mov word [esi+6], 14h
+        VxDCall 00100005h       ; BlockDev_Command_Complete
+        ret
+global _bd_sync_nop
+_bd_sync_nop:
+        clc
+        ret
+
+; WINDISK.386 (device 3D33h) services for the CD file system (cdcs.c): cdecl, 6 arguments
+%macro WDCALL 2
+global %1
+%1:
+        push ebp
+        mov ebp, esp
+        push dword [ebp+28]
+        push dword [ebp+24]
+        push dword [ebp+20]
+        push dword [ebp+16]
+        push dword [ebp+12]
+        push dword [ebp+8]
+        VxDCall %2
+        add esp, 24
+        pop ebp
+        ret
+%endmacro
+WDCALL _wd_blk_io, 3D330002h    ; (h, lba_lo, lba_hi, count, buf, write): 0 ok
+WDCALL _wd_cd_media, 3D330004h  ; (h): bit 0 medium, bits 8-15 changes; < 0 error
+WDCALL _wd_cd_lookup, 3D330006h ; (unit, struct pdrinfo *): 0 found
 
 ; VSHARE.386 (device 483h, file sharing and byte-range locks; the services VFAT.386 uses).
 ; Each: u32 vs_N(a, b, c, d, e), 0 = allowed. The five arguments are passed on as they are.

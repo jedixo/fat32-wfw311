@@ -38,6 +38,37 @@ Permanent swap file
   the same start (PageFile_Init_File at PAGESWAP's Device_Init), so it is used from
   the next start of Windows.
 
+CD/DVD drives (cdfs.c): ISO 9660 in 32-bit code
+- Without it every CD access under Windows runs MSCDEX and the DOS CD driver in
+  V86 mode. With WINDISK's WINCD.SYS as the DOS CD driver (MSCDEX /D:WINCD001),
+  FAT32.386 takes the CD letters over at its Device_Init: it asks MSCDEX for its
+  drives (INT 2Fh 1501h, 150Dh), and for each WINCD001 unit asks WINDISK.386 for the
+  drive (service 6, cd_lookup). WINDISK.386 (3D33h) must be loaded and announce
+  the service (WINF_INFO caps bit 0, INT 2Fh D301h); WINDISK 1.2 lacks it, and
+  then the CD drives stay with MSCDEX.
+- IFSMGR 3.11 only mounts letters it believes lie on a BlockDev drive, so each CD
+  letter gets a stand-in BlockDev device (INT 13h number 8Fh down, commands fail)
+  and an entry in IFSMGR's table; IFSMGR then mounts it through FAT32.386 and sends
+  the letter's INT 21h calls to it, not to MSCDEX.
+- Sectors are read through WINDISK.386 (service 2, blk_io) into a 16-sector cache.
+  The disc is checked through its change count (service 4, cd_media): after a swap
+  the volume descriptors are read again; right after a swap FAT32.386 waits up to 3
+  seconds for the drive to become ready rather than fail with "not ready".
+- ISO 9660 and UDF (1.02 to 2.60, type 1 partition maps: DVD-Video, burned data
+  DVDs and CDs; not yet the metadata partition of UDF 2.50+ Blu-ray discs). On a
+  disc with both, ISO 9660 is read (as MSCDEX shows it); [FAT32] UDF=1 reads UDF.
+  UDF directories and files: File Identifier Descriptors, File Entries and
+  Extended File Entries, short / long / embedded allocation descriptors, their
+  continuation extents, unrecorded extents read as zeros.
+- Read only: 8.3 names (ISO ";1" and a trailing dot dropped). A name that does not
+  fit becomes an alias of its first three letters, "~" and four hex digits of a
+  hash of the whole name ("Long File Name.text" -> LON~8674.TEX), the same at
+  every look. Directories, dates, attributes (hidden, directory, read-only), the
+  volume label (UDF: the logical volume name); writes get "access denied".
+- IFSMGR changes the letter's CDS entry; FAT32.386 puts it back at Windows' exit, so
+  MSCDEX has the drive again in MS-DOS.
+- [FAT32] CD=0 leaves the CD drives with MSCDEX.
+
 Status: FAT32.CPL (cpl\, Control Panel "32-bit File System")
 - FAT32.386 has device ID 3F32h and a PM/V86 API (INT 2Fh AX=1684h BX=3F32h):
   AX=0 version (0100h), AX=1 copies the status block (struct fstat in fat32.c, 26
@@ -51,6 +82,8 @@ SYSTEM.INI
   [386Enh] device=fat32.386 (with IFSMGR, and 32BitDiskAccess=on)
   [FAT32]  Drives=CD   only these drives (default: every FAT32 drive, and every FAT16
                        drive IFSMGR did not map for VFAT itself)
+           CD=0        leave the CD/DVD drives with MSCDEX (default: on, with WINCD.SYS)
+           UDF=1       read UDF rather than ISO 9660 on discs that have both
            Debug=1     log to the debug port E9h (QEMU -debugcon)
            Pause=1     (debugging) spin at the end of Device_Init until the logged
                        address is cleared
@@ -70,6 +103,14 @@ Tested (QEMU, WINDISK /FASTIDE): 300 MB FAT32 D: and 2 GB FAT16 C:, both mounted
 dir/type/copy/md/ren/del/fc of 92 DLLs under Windows; MS-DOS CHKDSK and FC after
 leaving Windows: no errors, no differences; permanent swap file on the FAT32 drive
 ("Using 32-bit Disk Access").
+CD (QEMU, PIIX IDE, WINCD.SYS): the WfW disc listed and 827 files copied with XCOPY
+in a DOS box under Windows, compared with FC in MS-DOS afterwards: no differences;
+disc swapped under Windows and in MS-DOS: the new disc's contents at the next access;
+no disc: "not ready" (critical error), no hang. UDF: a UDF 2.60 disc without a
+usable ISO 9660 descriptor, and a hybrid with UDF=1 (157 files: 3 MB, empty, 150
+in one directory, two levels deep, a long name): DIR /S and XCOPY /S, all files
+identical to the originals. With WINDISK 1.2 (no CD lookup service) the CD stays
+with MSCDEX and works.
 
 Build: build.sh (Open Watcom v2 in WATCOM_DIR, default C:\WATCOM; NASM 2.16 in NASM_DIR or on PATH) -> FAT32.386.
 fixle.py marks the LE file for the Windows 3.1 VMM loader.

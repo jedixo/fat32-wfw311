@@ -50,6 +50,8 @@ The Control Panel applet **32-bit File System** (FAT32.CPL) shows:
 | `[FAT32]` key | Meaning |
 |---|---|
 | `Drives=CD` | Only these drives. Default: every FAT32 drive, and every FAT16 drive IFSMGR did not map for VFAT itself. |
+| `CD=0` | Leave the CD/DVD drives with MSCDEX (see below). |
+| `UDF=1` | On discs with both ISO 9660 and UDF, read UDF. |
 | `Debug=1` | Log to I/O port E9h (QEMU's `-debugcon`). |
 | `Pause=1` | Debugging aid: spin at the end of Device_Init until the logged address is cleared, so a debugger can look at the other VxDs' init code. |
 
@@ -59,6 +61,17 @@ The Virtual Memory dialog lists the drives VFAT.386 reports. It uses VFAT's PM A
 - FAT32.386 answers the same call on its own device ID, 3F32h.
 - For the dialog to ask it, CPWIN386.CPL needs a one-word patch: in segment 1 at offset 4AC1h, `push 486h` becomes `push 3F32h` (file offset 16581h in WfW 3.11's CPWIN386.CPL).
 - Without the patch everything works; that line just says 16-Bit.
+
+## CD and DVD drives
+
+Under WfW 3.11, every CD access normally runs MSCDEX and a real-mode CD driver in V86 mode. FAT32.386 can read ISO 9660 discs in 32-bit code instead:
+- **Needs** WINDISK's `WINCD.SYS` as the DOS CD driver (`MSCDEX /D:WINCD001`), and a WINDISK.386 that offers the CD lookup service (service 6). WINDISK announces it through `WINF_INFO` (caps bit 0). WINDISK 1.2 does not have it yet: the change is proposed upstream. Without it, FAT32.386 leaves the CD drives with MSCDEX.
+- **How:** at Device_Init FAT32.386 asks MSCDEX for its drive letters, gives each WINCD001 drive a stand-in BlockDev device and an entry in IFSMGR's table, and IFSMGR then mounts the letter through FAT32.386. Sectors are read through WINDISK.386, with a 16-sector cache.
+- **Disc changes** are seen through WINDISK's change count. Right after a swap, FAT32.386 waits up to 3 seconds for the drive rather than fail with "not ready".
+- **ISO 9660 and UDF** (1.02 to 2.60 with type 1 partition maps: DVD-Video, burned data DVDs and CDs; not the metadata partition of UDF 2.50+ Blu-ray discs). On a disc with both, ISO 9660 is read, as MSCDEX would; `[FAT32] UDF=1` reads UDF instead.
+- **Read only, 8.3 names.** ISO's `;1` and a trailing dot are dropped. A name that does not fit 8.3 gets a stable alias: its first three letters, `~` and four hex digits of a hash of the whole name (`Long File Name.text` → `LON~8674.TEX`).
+- At Windows' exit the letter's CDS entry is put back, so MSCDEX has the drive again in MS-DOS.
+- `[FAT32] CD=0` turns it off.
 
 ## How it works
 

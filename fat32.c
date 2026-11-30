@@ -1216,6 +1216,13 @@ static struct vol *vol_parse(struct bdd *b, u32 start, u8 drive, int *err)
     return v;
 }
 
+
+extern u32 __cdecl bd_register(void *bdd);
+extern void __cdecl bd_cmd_fail(void);
+extern void __cdecl bd_sync_nop(void);
+
+#include "cdfs.c"
+
 static int __cdecl fsd_mount(struct ioreq *ir)
 {
     struct vol *v;
@@ -1223,7 +1230,7 @@ static int __cdecl fsd_mount(struct ioreq *ir)
     int err;
     enter();
     if (ir->ir_flags != 0) {                                /* unmount / verify / ... */
-        if (ir->ir_flags == 2 && ir->ir_rh) {
+        if (ir->ir_flags == 2 && ir->ir_rh && *(u32 *)ir->ir_rh != CDMAGIC) {
             struct vol **p;
             v = VOL(ir);
             cache_drop(v);
@@ -1233,6 +1240,7 @@ static int __cdecl fsd_mount(struct ioreq *ir)
         return leave(ir, 0);
     }
     logf("fat32: mount drive %x start %x bdd %x\r\n", ir->ir_user, ir->ir_pos, (u32)b);
+    if (ir->ir_user < 26 && cdv[ir->ir_user]) return leave(ir, cd_mount(ir));   /* CD drive */
     if (!wanted(ir->ir_user) || !b) return leave(ir, E_INVFN);
     v = vol_parse(b, ir->ir_pos, ir->ir_user, &err);
     if (!v) return leave(ir, err);
@@ -1488,6 +1496,7 @@ void __cdecl fsd_device_init(u32 vm, u32 *client)
     u32 *start, ddt, n = 0;
     int i, e;
     vols = 0; files = 0; cuse = 0; srchnext = 0; alldrives = 1; vshare = 0;
+    mset(cdv, 0, sizeof(cdv)); mset(cdsp, 0, sizeof(cdsp)); mset(cdc, 0, sizeof(cdc)); mset(cds, 0, sizeof(cds)); cduse = 0; cdsnext = 0;
     mset(cache, 0, sizeof(cache)); mset(srch, 0, sizeof(srch)); mset(drives, 0, sizeof(drives));
     mset(mapb, 0, sizeof(mapb)); mset(maps, 0, sizeof(maps));
     mset(&st, 0, sizeof(st)); st.ver = 1; st.size = sizeof(st); st.swapdrive = 0xFF;
@@ -1558,6 +1567,7 @@ void __cdecl fsd_device_init(u32 vm, u32 *client)
         }
     }
     swap_setup(vm, client);
+    cdfs_init(vm, client, flags, i13, start);
     i = ifs_register_mount(fsd_mount);
     logf("fat32: FSD slot %x\r\n", (u32)i, 0, 0);
     /* [FAT32] Pause=N (debugging): spin here so a debugger can see the other VxDs' init code */
@@ -1602,5 +1612,6 @@ void __cdecl fsd_system_exit(u32 vm, u32 *client)
     mset(&r, 0, sizeof(r)); r.eax = 0x4A10; r.ebx = 2; v86_int(vm, client, 0x2F, &r);
     mset(&r, 0, sizeof(r)); r.eax = 0x0D00; v86_int(vm, client, 0x21, &r);
     dos_rebuild_dpbs(vm, client, -1);
+    cdfs_exit();
     logf("fat32: exit, MS-DOS told to re-read the drives\r\n", 0, 0, 0);
 }
