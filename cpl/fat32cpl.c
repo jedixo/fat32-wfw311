@@ -131,7 +131,7 @@ static void fill(HWND dlg)
                 wsprintf(line, "%c:\tCD/DVD\tno disc\t\t\t\t%s", 'A' + i, (LPSTR)why(d->state));
             else if (d->fat == 0xCD || d->fat == 0xDF)
                 wsprintf(line, "%c:\t%s\t%s MB\t(disc)\t2 KB\t\t%s", 'A' + i,
-                         (LPSTR)(d->fat == 0xDF ? "UDF" : "ISO 9660"), (LPSTR)a, (LPSTR)why(d->state));
+                         (LPSTR)(d->fat == 0xDF ? "UDF" : "ISO"), (LPSTR)a, (LPSTR)why(d->state));
             else
                 wsprintf(line, "%c:\tFAT%d\t%s MB\t%s MB free\t%d KB\t%02Xh\t%s",
                          'A' + i, d->fat, (LPSTR)a, (LPSTR)b, (1 << d->spcshift) / 2, d->unit, (LPSTR)why(d->state));
