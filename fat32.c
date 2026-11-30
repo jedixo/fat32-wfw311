@@ -1496,7 +1496,10 @@ void __cdecl fsd_device_init(u32 vm, u32 *client)
     u32 *start, ddt, n = 0;
     int i, e;
     vols = 0; files = 0; cuse = 0; srchnext = 0; alldrives = 1; vshare = 0;
-    mset(cdv, 0, sizeof(cdv)); mset(cdsp, 0, sizeof(cdsp)); mset(cdc, 0, sizeof(cdc)); mset(cds, 0, sizeof(cds)); cduse = 0; cdsnext = 0;
+    /* static data is set here, not left to the loader: the Windows 3.1 VMM loader does not
+       zero the pages of an object beyond the file's data (most of _BSS), so the next start
+       of Windows in the same MS-DOS session finds what the previous one left there */
+    mset(cdv, 0, sizeof(cdv)); mset(cdsp, 0, sizeof(cdsp)); mset(cdc, 0, sizeof(cdc)); mset(cds, 0, sizeof(cds)); cduse = 0; cdsnext = 0; cdcmem = 0;
     mset(cache, 0, sizeof(cache)); mset(srch, 0, sizeof(srch)); mset(drives, 0, sizeof(drives));
     mset(mapb, 0, sizeof(mapb)); mset(maps, 0, sizeof(maps));
     mset(&st, 0, sizeof(st)); st.ver = 1; st.size = sizeof(st); st.swapdrive = 0xFF;

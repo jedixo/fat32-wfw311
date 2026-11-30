@@ -23,6 +23,13 @@ How it fits into WfW 3.11
   written back at the end of every request; file data goes through a 64 KB buffer.
 - At Windows' exit MS-DOS is told to re-read the drives: SMARTDRV reset, INT 21h 0Dh,
   and the drives' DPBs marked for rebuilding (free count, buffers).
+- Static data is set at Device_Init, never left to the loader: the Windows 3.1 VMM
+  loader does not zero the pages of an object beyond the file's data (most of _BSS),
+  and when Windows starts again in the same MS-DOS session they hold what the last
+  session left there. A stale buffer pointer in the CD code (kept from the previous
+  session) made the next session write into memory VMM had given to others: fixed
+  pages without page table entries, Win32s programs ending Windows. Watcom's layout
+  cannot simply be changed to put _BSS in the file (that LE no longer loads).
 
 Permanent swap file
 - IFSMGR does not mount a drive while MS-DOS has a file open on it, and a temporary
@@ -110,7 +117,9 @@ no disc: "not ready" (critical error), no hang. UDF: a UDF 2.60 disc without a
 usable ISO 9660 descriptor, and a hybrid with UDF=1 (157 files: 3 MB, empty, 150
 in one directory, two levels deep, a long name): DIR /S and XCOPY /S, all files
 identical to the originals. With WINDISK 1.2 (no CD lookup service) the CD stays
-with MSCDEX and works.
+with MSCDEX and works. Windows started three times in one MS-DOS session (exit, WIN):
+the CD read each time, Win32s programs run. Same XCOPY of 827 files through MSCDEX
+(CD=0): 5 min 21 s, through FAT32.386: 13 s.
 
 Build: build.sh (Open Watcom v2 in WATCOM_DIR, default C:\WATCOM; NASM 2.16 in NASM_DIR or on PATH) -> FAT32.386.
 fixle.py marks the LE file for the Windows 3.1 VMM loader.

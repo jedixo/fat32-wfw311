@@ -734,12 +734,11 @@ static void cdfs_init(u32 vm, u32 *client, u8 *flags, u8 *i13, u32 *start)
         vmm_temp_v86_free();
         return;
     }
+    if (!(cdcmem = vmm_alloc(NCDC * 2048))) { vmm_temp_v86_free(); return; }
+    for (i = 0; i < NCDC; i++) cdc[i].data = cdcmem + i * 2048;
     /* MSCDEX: its drives (1501h: 5 bytes each, at most 130) and their letters (150Dh) */
     mset(&r, 0, sizeof(r)); r.eax = 0x1501; r.es = la >> 4; r.ebx = la & 15; v86_int(vm, client, 0x2F, &r);
     mset(&r, 0, sizeof(r)); r.eax = 0x150D; r.es = la >> 4; r.ebx = (la & 15) + 0xA0; v86_int(vm, client, 0x2F, &r);
-    if (!cdcmem) cdcmem = vmm_alloc(NCDC * 2048);
-    if (!cdcmem) { vmm_temp_v86_free(); return; }
-    for (i = 0; i < NCDC; i++) cdc[i].data = cdcmem + i * 2048;
     for (i = 0; i < n && ndrv < NCDDRV; i++) {
         u8 sub = p[i * 5], letter = p[0xA0 + i];
         u32 fp = *(u32 *)(p + i * 5 + 1);
