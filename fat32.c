@@ -1032,7 +1032,14 @@ static int __cdecl vf_dir(struct ioreq *ir)
     struct found f;
     int r;
     enter();
-    if (vchk(ir)) return leave(ir, ioerr);
+    /* a floppy without a readable disk (none, unformatted): a directory check gets "path
+       not found", not a critical error, as MS-DOS answers it, and the root exists. IFSMGR checks A:\ when
+       Windows starts; any error there (critical or not) ended Windows. */
+    if (vchk(ir)) {
+        r = ioerr; ioerr = 0;
+        if (ir->ir_flags != 2) return leave(ir, r);
+        return leave(ir, ir->ir_ppath && ir->ir_ppath[0] == 0x5C && !ir->ir_ppath[1] ? 0 : E_NOPATH);   /* the root is always there */
+    }
     r = lookup(v, ir->ir_ppath, &f);
     if (ir->ir_flags == 2) {                                /* check */
         if (r || !(f.d.attr & A_DIR)) return leave(ir, E_NOPATH);
@@ -1947,6 +1954,21 @@ static int label_op(int drv, const u8 *name, int create)
     return r;
 }
 
+/* MS-DOS's drive parameter block of drive drv (0 = A:), through the list of lists */
+static u8 *dpb_of(u32 vm, u32 *client, int drv)
+{
+    struct v86regs r;
+    u32 hi = *(u32 *)(vm + 4), p, n;
+    mset(&r, 0, sizeof(r)); r.eax = 0x5200; v86_int(vm, client, 0x21, &r);
+    p = *(u32 *)(hi + r.es * 16 + (r.ebx & 0xFFFF));
+    for (n = 0; n < 32 && (p & 0xFFFF) != 0xFFFF; n++) {
+        u8 *d = (u8 *)(hi + (p >> 16) * 16 + (p & 0xFFFF));
+        if (d[0] == drv) return d;
+        p = *(u32 *)(d + 0x19);
+    }
+    return 0;
+}
+
 u32 __cdecl fsd_int21(u32 vm, u32 *client)
 {
     u32 ax = client[7] & 0xFFFF, cx = client[6] & 0xFFFF, hi = *(u32 *)(vm + 4), p, n;
@@ -1975,6 +1997,26 @@ u32 __cdecl fsd_int21(u32 vm, u32 *client)
         if (d < 0) { mset(&r, 0, sizeof(r)); r.eax = 0x1900; v86_int(vm, client, 0x21, &r); d = (int)(r.eax & 0xFF); }
         if (!ours(d)) return 1;
         client[7] = (client[7] & 0xFFFFFF00UL) | (label_op(d, fcb + 8, (ax >> 8) == 0x16) ? 0xFF : 0);
+        return 0;
+    }
+    /* 4408h removable?, 4409h remote?, 440Eh/440Fh logical drive map: IFSMGR answers them
+       wrongly for an FSD's drive (DISKCOPY: "does not exist or is non-removable") */
+    if ((ax == 0x4408 || ax == 0x4409 || ax == 0x440E || ax == 0x440F) && (client[4] & 0xFF) == 0) {
+        mset(&r, 0, sizeof(r)); r.eax = 0x1900; v86_int(vm, client, 0x21, &r);
+        drv = (int)(r.eax & 0xFF);
+    }
+    if ((ax == 0x4408 || ax == 0x4409 || ax == 0x440E || ax == 0x440F) && drv >= 0 && ours(drv)) {
+        u16 attr = 0;
+        if (ax == 0x4409) {
+            u8 *d = dpb_of(vm, client, drv);
+            if (d) {
+                u32 dev = *(u32 *)(d + 0x13);
+                attr = *(u16 *)(hi + (dev >> 16) * 16 + (dev & 0xFFFF) + 4);
+            }
+            client[5] = (client[5] & 0xFFFF0000UL) | (attr & ~0x9000u);          /* local, not SUBST */
+        } else if (ax == 0x4408) client[7] = (client[7] & 0xFFFF0000UL) | (drv < 26 && flb[drv] ? 0 : 1);
+        else client[7] &= 0xFFFFFF00UL;                                      /* one letter per device */
+        client[11] &= ~1UL;
         return 0;
     }
     if (ax == 0x4411 && drv >= 0 && ours(drv) && (cat == 0x08 || cat == 0x48)) {

@@ -101,7 +101,12 @@ MS-DOS disk functions IFSMGR 3.11 refuses for an FSD's drives
   - absolute disk read/write (INT 25h/26h, INT 21h 7305h): through BlockDev, as the
     file system's own I/O; a write drops the volume's cache;
   - volume labels through extended FCBs (INT 21h 16h create, 13h delete with
-    attribute 08h): the root directory's label entry.
+    attribute 08h): the root directory's label entry;
+  - 4408h (removable?), 4409h (remote?: the driver's attribute word, local) and
+    440Eh/440Fh (logical drive map: one letter): DISKCOPY refused the drives without.
+- A floppy without a readable disk (none, unformatted): a directory check of the root
+  succeeds and of any other path gets "path not found", not a critical error. IFSMGR
+  checks A:\ when Windows starts, and a critical error there ended Windows.
 
 Status: FAT32.CPL (cpl\, Control Panel "32-bit File System")
 - FAT32.386 has device ID 3F32h and a PM/V86 API (INT 2Fh AX=1684h BX=3F32h):
