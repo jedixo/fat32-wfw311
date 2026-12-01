@@ -132,7 +132,10 @@ static struct bdd *flbad;
 #define E_NOTREADY 0x15
 #define E_BADCHG 0x22
 #define FLPY 0x59504C46UL
-static int isfloppy(struct bdd *b) { return !(b->flags & 1) && b->int13 < 2 && *(u32 *)((u8 *)b + 0x70) == FLPY; }
+/* a removable drive of FLOPPY.386 (int13 0/1) or of the USB driver (60h + slot): descriptors
+   with FLPY at +70h and the media function at +74h */
+#define ISUSB(b) ((b)->int13 >= 0x60 && (b)->int13 < 0x70)
+static int isfloppy(struct bdd *b) { return !(b->flags & 1) && (b->int13 < 2 || ISUSB(b)) && *(u32 *)((u8 *)b + 0x70) == FLPY; }
 
 static int disk_io(struct bdd *b, u32 lba, u32 n, void *buf, int wr)
 {
@@ -1313,6 +1316,8 @@ static struct vol *vol_parse(struct bdd *b, u32 start, u8 drive, int *err)
         return 0;
     }
     v->freecnt = 0xFFFFFFFFUL;
+    v->ok = 1;                           /* being looked at: cget must not call vready for it */
+    v->chk = st.requests;
     if (v->fat32) {
         v->rootclus = *(u32 *)(bs + 44);
         v->fsinfo = *(u16 *)(bs + 48);
@@ -1377,8 +1382,9 @@ static int vready(struct vol *v)
             v->next = keep.next; v->gen = keep.gen; v->epoch = keep.epoch; v->chk = keep.chk;
             vmm_free(n);
             v->ok = 1;
-            count_free(v);
-            logf("fat32: floppy %x: FAT%x, %x clusters\r\n", v->drive, v->fat12 ? 0x12 : 0x16, v->maxclus - 1);
+            /* a big FAT32 stick's FAT takes long to read: FSInfo's count then */
+            if (!v->fat32 || v->freecnt == 0xFFFFFFFFUL || v->fatsz <= 1024) count_free(v);
+            logf("fat32: removable %x: FAT%x, %x clusters\r\n", v->drive, v->fat32 ? 0x32 : v->fat12 ? 0x12 : 0x16, v->maxclus - 1);
         } else {
             v->err = (u8)(ioerr ? ioerr : E_GENERAL);
             logf("fat32: floppy %x: no FAT file system (%x)\r\n", v->drive, v->err, 0);
@@ -1438,6 +1444,73 @@ static void fl_map(int drv, u8 unit, u8 *flags, u8 *i13, u32 *start)
 }
 
 #include "cdfs.c"
+
+/* ---- USB disks ----
+   The USB driver (USB.386) has a removable BlockDev device per slot; MS-DOS has no drive
+   letter for them. Each gets the first free one: its current directory structure is made
+   valid as MSCDEX makes a CD drive's (network + physical), so that MS-DOS and the programs
+   accept the letter, and IFSMGR sends its calls here. Put back when Windows ends. */
+static u8 *ucds[26], ucdssave[26][CDSLEN];
+static void usb_map(u32 vm, u32 *client, u8 *flags, u8 *i13, u32 *start)
+{
+    struct v86regs r;
+    struct bdd *b, *sb;
+    u32 hi = *(u32 *)(vm + 4), fp, lol;
+    u8 *cds0;
+    int drv = 2, last, k;
+    const char *s = vmm_profile_string("FAT32", "USB");
+    if (s && (*s == '0' || upc(*s) == 'N' || upc(*s) == 'F')) return;
+    for (b = bd_device_list(); b; b = (struct bdd *)b->next) if (isfloppy(b) && ISUSB(b)) break;
+    if (!b) return;
+    mset(&r, 0, sizeof(r)); r.eax = 0x5200; v86_int(vm, client, 0x21, &r);
+    lol = hi + r.es * 16 + (r.ebx & 0xFFFF);
+    fp = *(u32 *)(lol + 0x16);
+    cds0 = (u8 *)(hi + (fp >> 16) * 16 + (fp & 0xFFFF));
+    last = *(u8 *)(lol + 0x21);
+    if (last > 26) last = 26;
+    for (k = 2; k < last; k++) if (*(u16 *)(cds0 + k * CDSLEN + 0x43)) drv = k + 1;    /* after the last letter in use */
+    /* slot order: BlockDev's list is the other way round */
+    for (k = 0; k < 16; k++) {
+        u8 *c;
+        for (b = bd_device_list(); b; b = (struct bdd *)b->next) if (isfloppy(b) && b->int13 == 0x60 + k) break;
+        if (!b) continue;
+        while (drv < last && (*(u16 *)(cds0 + drv * CDSLEN + 0x43) || start[drv] != 0xFFFFFFFFUL || !wanted(drv))) drv++;
+        if (drv >= last) { logf("fat32: no drive letter left for USB slot %x\r\n", k, 0, 0); return; }
+        if (!(sb = standin("FAT32USB"))) { logf("fat32: USB: BlockDev refused the stand-in\r\n", 0, 0, 0); return; }
+        c = cds0 + drv * CDSLEN;
+        ucds[drv] = c;
+        mcpy(ucdssave[drv], c, CDSLEN);
+        mset(c, 0, CDSLEN);
+        c[0] = (u8)('A' + drv); c[1] = ':'; c[2] = '\\';
+        *(u16 *)(c + 0x43) = 0xC000;
+        *(u32 *)(c + 0x49) = 0xFFFFFFFFUL;
+        *(u16 *)(c + 0x4D) = 0xFFFF;
+        *(u16 *)(c + 0x4F) = 2;
+        start[drv] = 1UL << 16;
+        i13[drv] = sb->int13;
+        flags[drv] |= 0x13;
+        flb[drv] = b;
+        st.d[drv].state = DS_MAPPED;
+        st.d[drv].unit = b->int13;
+        logf("fat32: USB slot %x is drive %x\r\n", k, drv, 0);
+        drv++;
+    }
+}
+
+static void usb_exit(void)
+{
+    int i;
+    for (i = 0; i < 26; i++) if (ucds[i]) mcpy(ucds[i], ucdssave[i], CDSLEN);
+}
+
+/* the USB drive has a volume? (not mounted or looked at: asks its driver) */
+static int usb_empty(int drv)
+{
+    flmedia_t fn;
+    if (drv < 0 || drv >= 26 || !flb[drv] || !ISUSB(flb[drv])) return 0;
+    fn = *(flmedia_t *)((u8 *)flb[drv] + 0x74);
+    return !(fn(flb[drv]) & 0x80000000UL);
+}
 
 static int __cdecl fsd_mount(struct ioreq *ir)
 {
@@ -1728,7 +1801,7 @@ void __cdecl fsd_device_init(u32 vm, u32 *client)
     mset(cdv, 0, sizeof(cdv)); mset(cdsp, 0, sizeof(cdsp)); mset(cdc, 0, sizeof(cdc)); mset(cds, 0, sizeof(cds)); cduse = 0; cdsnext = 0; cdcmem = 0;
     mset(cache, 0, sizeof(cache)); mset(srch, 0, sizeof(srch)); mset(drives, 0, sizeof(drives));
     mset(mapb, 0, sizeof(mapb)); mset(maps, 0, sizeof(maps));
-    mset(flb, 0, sizeof(flb)); mset(flunit, 0, sizeof(flunit)); mset(sbdd, 0, sizeof(sbdd)); nstand = 0; ioerr = 0; flbad = 0;
+    mset(ucds, 0, sizeof(ucds)); mset(flb, 0, sizeof(flb)); mset(flunit, 0, sizeof(flunit)); mset(sbdd, 0, sizeof(sbdd)); nstand = 0; ioerr = 0; flbad = 0;
     mset(&st, 0, sizeof(st)); st.ver = 1; st.size = sizeof(st); st.swapdrive = 0xFF;
     s = vmm_profile_string("FAT32", "Debug");
     dbg = s && (*s == '1' || *s == 'y' || *s == 'Y' || *s == 'o' || *s == 'O');
@@ -1799,6 +1872,7 @@ void __cdecl fsd_device_init(u32 vm, u32 *client)
     }
     swap_setup(vm, client);
     cdfs_init(vm, client, flags, i13, start);
+    usb_map(vm, client, flags, i13, start);
     if (vmm_hook_v86_21() || vmm_hook_v86_abs(0x25) || vmm_hook_v86_abs(0x26))
         logf("fat32: V86 interrupt hook refused\r\n", 0, 0, 0);
     i = ifs_register_mount(fsd_mount);
@@ -2007,6 +2081,10 @@ u32 __cdecl fsd_int21(u32 vm, u32 *client)
     }
     if ((ax == 0x4408 || ax == 0x4409 || ax == 0x440E || ax == 0x440F) && drv >= 0 && ours(drv)) {
         u16 attr = 0;
+        if (usb_empty(drv)) {                        /* no stick: no such drive (File Manager's drive list) */
+            client[7] = (client[7] & 0xFFFF0000UL) | 0x0F; client[11] |= 1;
+            return 0;
+        }
         if (ax == 0x4409) {
             u8 *d = dpb_of(vm, client, drv);
             if (d) {
@@ -2092,5 +2170,6 @@ void __cdecl fsd_system_exit(u32 vm, u32 *client)
     mset(&r, 0, sizeof(r)); r.eax = 0x0D00; v86_int(vm, client, 0x21, &r);
     dos_rebuild_dpbs(vm, client, -1);
     cdfs_exit();
+    usb_exit();
     logf("fat32: exit, MS-DOS told to re-read the drives\r\n", 0, 0, 0);
 }

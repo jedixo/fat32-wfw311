@@ -76,6 +76,14 @@ CD/DVD drives (cdfs.c): ISO 9660 in 32-bit code
   MSCDEX has the drive again in MS-DOS.
 - [FAT32] CD=0 leaves the CD drives with MSCDEX.
 
+USB disks, with USB.386 (ports\usb; github.com/jedixo/usb-wfw311)
+- The USB driver has a removable BlockDev device (pseudo drive 60h + slot) per drive slot,
+  with the same media function as FLOPPY.386. MS-DOS has no letter for them: each gets
+  the first letter after the last one in use, its current directory structure made valid
+  as MSCDEX makes a CD drive's and put back when Windows ends ([FAT32] USB=0: none).
+- FAT12, FAT16 and FAT32. With no stick in the slot, 4408h/4409h answer "invalid drive",
+  so File Manager does not list the letter; other calls are "not ready".
+
 Floppy drives (FAT12), with FLOPPY.386 (ports\floppy)
 - FLOPPY.386 drives the floppy controller in 32-bit code and registers each drive with
   BlockDev; after its descriptor (+70h) come 'FLPY' and a function telling whether a
