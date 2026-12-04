@@ -2,9 +2,9 @@
 # build.sh: FAT32.386 (Open Watcom v2 + NASM, Git Bash on Windows)
 set -e
 HERE=$(cd "$(dirname "$0")" && pwd)
-WAT=$(cygpath -u "${WATCOM_DIR:-/c/WATCOM}")
+WAT=${WATCOM_DIR:-/c/Users/jake/tools/watcom}
 export WATCOM=$(cygpath -w "$WAT")
-export PATH=$WAT/binnt64:$WAT/binnt:$(cygpath -u "${NASM_DIR:-/c/NASM}"):$PATH
+export PATH=$WAT/binnt64:$WAT/binnt:${NASM_DIR:-/c/Users/jake/tools/nasm/nasm-2.16.03}:$PATH
 O=${OBJ:-$HERE/obj}
 mkdir -p "$O"
 cd "$HERE"

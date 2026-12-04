@@ -1,6 +1,6 @@
 #!/bin/sh
 # builds FAT32.CPL (Control Panel applet "32-bit File System") - Open Watcom, 16-bit Windows
-W=$(cygpath -u "${WATCOM_DIR:-/c/WATCOM}")
+W=${WATCOM_DIR:-/c/Users/jake/tools/watcom}
 export WATCOM=$(cygpath -w $W)
 export PATH="$W/binnt64:$W/binnt:$PATH"
 export INCLUDE="$WATCOM\\h;$WATCOM\\h\\win"

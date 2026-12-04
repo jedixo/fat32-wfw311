@@ -358,6 +358,16 @@ _v86_int:
         popad
         ret
 
+; u32 vmm_global_v86(u32 size, u32 flags): V86 linear address of a buffer below 1 MB in
+; every VM (GVDAInstance: each VM its own copy), Device_Init only; 0 = none
+global _vmm_global_v86
+_vmm_global_v86:
+        push dword [esp+8]
+        push dword [esp+8]
+        VxDCall 000100A8h       ; _Allocate_Global_V86_Data_Area
+        add esp, 8
+        ret
+
 ; u32 vmm_temp_v86(u32 size): V86 linear address of a temporary buffer (init only), 0 = none
 global _vmm_temp_v86
 _vmm_temp_v86:
@@ -426,6 +436,7 @@ global %1
 WDCALL _wd_blk_io, 3D330002h    ; (h, lba_lo, lba_hi, count, buf, write): 0 ok
 WDCALL _wd_cd_media, 3D330004h  ; (h): bit 0 medium, bits 8-15 changes; < 0 error
 WDCALL _wd_cd_lookup, 3D330006h ; (unit, struct pdrinfo *): 0 found
+WDCALL _wd_cd_command, 3D330005h ; (h, const u8 *cdb, void *buf, len, u8 *sense): a packet command, 0 ok
 
 ; VSHARE.386 (device 483h, file sharing and byte-range locks; the services VFAT.386 uses).
 ; Each: u32 vs_N(a, b, c, d, e), 0 = allowed. The five arguments are passed on as they are.
@@ -455,4 +466,71 @@ global _dbg_out
 _dbg_out:
         mov al, [esp+4]
         out 0E9h, al
+        ret
+
+; ---- long file names for protected-mode callers (Windows programs, DPMI programs) ----
+; WfW reflects a protected-mode INT 21h it does not know to V86 mode without translating
+; its pointers. A PM callback takes over the PM INT 21h vector (as DOSLFN's LFNXLAT.386
+; does): AH=71h goes to V86MMGR_Xlat_API with a script from lfn_pm_script (lfn.c), which
+; copies the strings and buffers below 1 MB and runs the INT 21h in V86 mode, where
+; fsd_int21 answers it; any other function goes on to the previous handler.
+segment _LDATA
+pm21_ofs        dd 0
+pm21_sel        dd 0
+segment _LTEXT
+extern _lfn_pm_script
+extern _lfn_pm_after
+
+; u32 vmm_hook_pm_21(void): 0 = hooked (Device_Init)
+global _vmm_hook_pm_21
+_vmm_hook_pm_21:
+        pushad
+        mov eax, 21h
+        VxDCall 00010044h       ; Get_PM_Int_Vector: CX:EDX
+        movzx ecx, cx
+        mov [pm21_ofs], edx
+        mov [pm21_sel], ecx
+        mov esi, thk_pm21
+        xor edx, edx
+        VxDCall 0001000Ch       ; Allocate_PM_Call_Back: EAX = selector:offset
+        jc .fail
+        movzx edx, ax
+        mov ecx, eax
+        shr ecx, 16
+        mov eax, 21h
+        VxDCall 00010045h       ; Set_PM_Int_Vector
+        popad
+        xor eax, eax
+        ret
+.fail:  popad
+        mov eax, 1
+        ret
+
+; the callback: EBX = VM, EBP = client registers
+thk_pm21:
+        movzx eax, word [ebp+1Ch]       ; Client_AX
+        cmp ah, 71h
+        je .lfn
+        mov edx, [pm21_ofs]
+        mov ecx, [pm21_sel]
+        VxDCall 00010049h       ; Simulate_Far_Jmp: on to the previous handler
+        ret
+.lfn:
+        VxDCall 00010047h       ; Simulate_Iret: the call is ours
+        push eax                ; the function, for lfn_pm_after
+        push ebx
+        push ebp
+        push eax
+        call _lfn_pm_script     ; (AX, client): the translation script
+        add esp, 8
+        pop ebx
+        mov edx, eax
+        VxDCall 00060006h       ; V86MMGR_Xlat_API
+        pop eax
+        push ebx
+        push ebp
+        push eax
+        call _lfn_pm_after      ; (AX, client): results in registers the script put back
+        add esp, 8
+        pop ebx
         ret

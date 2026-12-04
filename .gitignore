@@ -6,3 +6,5 @@ obj/
 *.ico
 cpl/fat32.cpl
 /FAT32.386
+/test/host
+*.exe
